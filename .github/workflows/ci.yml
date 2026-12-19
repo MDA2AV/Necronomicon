@@ -14,15 +14,16 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends gnucobol3 make gcc libssl-dev \
-            libdeflate-dev python3 git ca-certificates
+            libdeflate-dev python3 git ca-certificates openssl
       - uses: actions/checkout@v5
       - name: Build
         run: |
           make
-          cobc -x -free -O2 -fstatic-call -I copy -A -Wno-builtin-declaration-mismatch \
-            -o build/hello examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
+          FLAGS="-free -O2 -fstatic-call -I copy -A -Wno-builtin-declaration-mismatch -A -fno-tree-slp-vectorize"
+          cobc -x $FLAGS -o build/hello examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
+          cobc -x $FLAGS -o build/testapp tests/http/testapp.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
       - name: HTTP/1.1
-        run: python3 tests/http/run.py build/hello
+        run: python3 tests/http/run.py build/testapp
       - name: JSON
         # HttpArena's json profile: its document generator, its validator's cases
         # and JSONTestSuite, from its scripts directory

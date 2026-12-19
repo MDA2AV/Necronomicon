@@ -40,6 +40,9 @@ WORKING-STORAGE SECTION.
 78 MSG-NOSIGNAL        VALUE 16384.
 78 E-INTR              VALUE 4.
 78 E-AGAIN             VALUE 11.
+78 E-NFILE             VALUE 23.
+78 E-MFILE             VALUE 24.
+78 O-RDONLY-CLOEXEC    VALUE 524288.
 78 SYS-SENDTO          VALUE 44.            *> recvfrom, sendto and the epoll waits go
 78 SYS-RECVFROM        VALUE 45.            *> through syscall(): glibc's own wrappers add
 78 SYS-EPOLL-WAIT      VALUE 232.           *> a cancellation point to every call
@@ -66,7 +69,6 @@ WORKING-STORAGE SECTION.
 
 *> ── Sizes ───────────────────────────────────────────────────────────────────
 78 MAX-EVENTS          VALUE 512.           *> events taken in one wait
-78 RBUF-CAP            VALUE 65536.         *> the worker's read buffer
 78 MAX-HEAD            VALUE 65536.         *> a request's line and headers
 78 MAX-ROUTES          VALUE 64.
 78 MAX-USES            VALUE 8.
@@ -86,6 +88,9 @@ WORKING-STORAGE SECTION.
 01 ERRNO-PTR           USAGE POINTER.
 01 ONE                 BINARY-LONG VALUE 1. *> a loop's start: a MOVE of a literal goes
 01 MINUS-ONE           BINARY-LONG VALUE -1.  *> through libcob
+01 TWO                 BINARY-LONG VALUE 2.
+01 THREE               BINARY-LONG VALUE 3.
+01 FOUR                BINARY-LONG VALUE 4.
 01 MINUS-ONE-64        BINARY-DOUBLE VALUE -1.
 01 MINUS-TWO           BINARY-LONG VALUE -2.
 01 RBUF-SIZE           BINARY-LONG VALUE 65536.
@@ -109,7 +114,6 @@ WORKING-STORAGE SECTION.
 01 CFG-MAX-BODY        BINARY-LONG VALUE 16777216.
 01 CFG-WORKERS         BINARY-LONG VALUE 0.
 01 ENV-VALUE           PIC X(32).
-01 ENV-DIGITS          PIC 9(5).
 
 *> ── Routes ──────────────────────────────────────────────────────────────────
 *> A route's path is cut into pieces: runs of literal bytes, and {params}, each
@@ -144,20 +148,17 @@ WORKING-STORAGE SECTION.
 01 METHOD-TEXT         PIC X(16).
 01 MW-COUNT            BINARY-LONG VALUE 0.
 01 MW-HANDLER          USAGE PROGRAM-POINTER OCCURS 8.
+01 AFTER-COUNT         BINARY-LONG VALUE 0.
+01 AFTER-HANDLER       USAGE PROGRAM-POINTER OCCURS 8.
 01 MW-I                BINARY-LONG.
 *> the path's {params} as the match found them
 01 CAP-COUNT           BINARY-LONG.
 01 CAP-AT              BINARY-LONG OCCURS 16.
 01 CAP-LEN             BINARY-LONG OCCURS 16.
-*> the query's name=value pairs
-01 QP-COUNT            BINARY-LONG.
-01 QP-NAME-AT          BINARY-LONG OCCURS 32.
-01 QP-NAME-LEN         BINARY-LONG OCCURS 32.
-01 QP-VALUE-AT         BINARY-LONG OCCURS 32.
-01 QP-VALUE-LEN        BINARY-LONG OCCURS 32.
-01 QP-I                BINARY-LONG.
 01 QN-I                BINARY-LONG.
 01 ARG-I               BINARY-LONG.
+01 QS                  BINARY-LONG.
+01 QUERY-END           BINARY-LONG.
 
 *> ── Workers ─────────────────────────────────────────────────────────────────
 01 WORKERS             BINARY-LONG VALUE 0.
@@ -167,6 +168,12 @@ WORKING-STORAGE SECTION.
 01 WORKER-I            BINARY-LONG.
 01 WORKER-PIDS.
    05 WORKER-PID       BINARY-LONG OCCURS 1024.
+01 WORKER-STARTS.
+   05 WORKER-STARTED   BINARY-DOUBLE OCCURS 1024.
+01 WAIT-STATUS         BINARY-LONG.
+01 DEAD-PID            BINARY-LONG.
+01 PID-SHOWN           PIC Z(9)9.
+01 QUICK-STOPS         BINARY-LONG VALUE 0.
 01 PARENT-PID          BINARY-LONG.
 01 CPU-MASK            PIC X(128).          *> cpu_set_t: 1,024 CPUs
 01 MASK-I              BINARY-LONG.
@@ -186,6 +193,10 @@ WORKING-STORAGE SECTION.
 01 EPOLL-FD            BINARY-LONG.
 *> struct epoll_event is packed on x86-64: the mask, then 64 bits of data whose
 *> low half - the first four bytes - carries the descriptor
+01 NO-EVENT.                                *> no events but a reset or an error
+   05 FILLER           BINARY-LONG UNSIGNED VALUE 0.
+   05 NO-EVENT-FD      BINARY-LONG.
+   05 FILLER           BINARY-LONG VALUE 0.
 01 IN-EVENT.
    05 FILLER           BINARY-LONG UNSIGNED VALUE 1.     *> EPOLLIN
    05 IN-EVENT-FD      BINARY-LONG.
@@ -204,9 +215,11 @@ WORKING-STORAGE SECTION.
 01 SOCK                  BINARY-LONG.         *> the connection at hand
 01 CX                  BINARY-LONG.         *> its row in CONNS: SOCK + 1
 01 NEW-FD              BINARY-LONG.
+01 SPARE-FD            BINARY-LONG VALUE -1. *> given up when the descriptors run out
+01 DEV-NULL            PIC X(10) VALUE Z"/dev/null".
 01 CONN-PTR            USAGE POINTER.
 01 CONN-CAP            BINARY-LONG.         *> rows in CONNS
-01 CONN-BYTES          BINARY-DOUBLE.       *> CONN-CAP rows of 56 bytes
+01 CONN-BYTES          BINARY-DOUBLE.       *> CONN-CAP rows of 64 bytes
 01 OLD-BYTES           BINARY-DOUBLE.
 01 GROW-BYTES          BINARY-DOUBLE.
 
@@ -234,7 +247,6 @@ WORKING-STORAGE SECTION.
 01 BLOCKED             PIC X.               *> Y: the socket took only part of the output
 01 CLOSE-AFTER         PIC X.               *> Y: close once the output is out
 01 PARKED              PIC X.               *> Y: the handler answers later
-01 TLS-WANTS-WRITE     PIC X.
 
 *> ── Writing ─────────────────────────────────────────────────────────────────
 01 OUT-PTR             USAGE POINTER.       *> the responses to the requests at hand
@@ -243,7 +255,6 @@ WORKING-STORAGE SECTION.
 01 OUT-NEED            BINARY-LONG.
 01 SENT                BINARY-LONG.
 01 SRC-PTR             USAGE POINTER.
-01 SRC-LEN             BINARY-LONG.
 01 W                   BINARY-LONG.         *> where in OUTB the next byte goes
 
 *> ── The request at hand ─────────────────────────────────────────────────────
@@ -269,8 +280,9 @@ WORKING-STORAGE SECTION.
 01 LC-I                BINARY-LONG.
 01 TOK-AT              BINARY-LONG.
 01 TOK-LEN             BINARY-LONG.
+01 TOK-I               BINARY-LONG.
+01 TOK-LC              PIC X(16).
 01 NUM                 BINARY-DOUBLE.
-01 NUM-COPY            BINARY-DOUBLE.
 01 NUM-OK              PIC X.
 01 NUM32               BINARY-LONG.         *> a length: 9 digits at most
 01 NUM32-COPY          BINARY-LONG.
@@ -283,6 +295,9 @@ WORKING-STORAGE SECTION.
 01 BODY-TOTAL          BINARY-LONG.
 01 BODY-AT             BINARY-LONG.
 01 FRAME-END           BINARY-LONG.
+01 CHUNK-AT            BINARY-LONG.
+01 SIGNIFICANT         BINARY-LONG.
+01 EXT-LEN             BINARY-LONG.
 01 COPY-TO             BINARY-LONG.
 01 LF-CHAR             PIC X VALUE X"0A".
 *> a byte, lower-cased; and a hex digit's value, 16 for none
@@ -339,6 +354,13 @@ WORKING-STORAGE SECTION.
 01 POWER-I             BINARY-LONG.
 01 DIGIT               BINARY-LONG.
 01 STARTED             PIC X.
+01 QUAD-TABLE.
+   05 QUAD             PIC X(4) OCCURS 10000.
+01 ND                  BINARY-LONG.
+01 D1                  BINARY-LONG.
+01 D2                  BINARY-LONG.
+01 D3                  BINARY-LONG.
+01 D4                  BINARY-LONG.
 
 *> ── The clock ───────────────────────────────────────────────────────────────
 *> struct timespec, 64 bits a field; seconds since boot and nanoseconds both fit
@@ -366,6 +388,9 @@ WORKING-STORAGE SECTION.
    05 MS-LEFT-LOW      BINARY-LONG.         *> MS-LEFT, once under 1,000
    05 FILLER           BINARY-LONG.
 01 MS-LEFT32           BINARY-LONG.
+01 MAX-SLEEP-MS        BINARY-DOUBLE VALUE 2000000000.
+01 PASS-SEC            BINARY-LONG.
+01 PASS-NSEC           BINARY-LONG.
 01 MS-SECONDS          BINARY-LONG.
 
 *> ── Timers: a pairing heap of deadlines ────────────────────────────────────
@@ -397,7 +422,6 @@ WORKING-STORAGE SECTION.
 01 SSL-CTX             USAGE POINTER.
 01 SSL-METHOD          USAGE POINTER.
 01 SSL                 USAGE POINTER.
-01 SSL-ERR             BINARY-LONG.
 01 TLS-CIPHERS         PIC X(32) VALUE Z"ECDHE+AESGCM:ECDHE+CHACHA20".
 
 *> ── gzip ────────────────────────────────────────────────────────────────────
@@ -423,19 +447,20 @@ LINKAGE SECTION.
 01 SYS-ERRNO           BINARY-LONG.
 01 BUF                 PIC X(268435456).
 01 OUTB                PIC X(268435456).
-01 ZB                  PIC X(268435456).
 01 HOLD                PIC X(268435456).    *> a connection's kept input or output
 *> the connections, by descriptor
 01 CONNS.
    05 CN OCCURS 16777216.
       10 CN-KIND       PIC X.               *> low-value: free, L: listener, S: TLS
                                             *> listener, C: connection, T: TLS one
-      10 CN-STATE      PIC X.               *> R: reading, W: waiting to write,
-                                            *> P: parked, H: TLS handshake
+      10 CN-STATE      PIC X.               *> R: reading, P: its handler answers
+                                            *> later, H: TLS handshake
       10 CN-CLOSING    PIC X.               *> Y: close once the output is out
       10 CN-CONTINUED  PIC X.               *> Y: 100 Continue sent for the request coming
       10 CN-GEN        BINARY-LONG.         *> one more for every connection on the descriptor
       10 CN-NEED       BINARY-LONG.         *> what the request coming needs, when known
+      10 CN-SCAN-OFF   BINARY-LONG.         *> a chunked body still coming: where its
+      10 CN-SCAN-TOTAL BINARY-LONG.         *> walk got to, and the data seen so far
       10 CN-IN-LEN     BINARY-LONG.
       10 CN-IN-CAP     BINARY-LONG.
       10 CN-OUT-LEN    BINARY-LONG.
@@ -471,6 +496,16 @@ NEC-ENTRIES.
 *> them on here with their text in fields of a fixed size.
 ENTRY "nec-core-route" USING ARG-METHOD ARG-PATTERN ARG-LEN ARG-HANDLER.
     PERFORM ADD-ROUTE
+    GOBACK.
+
+ENTRY "nec-core-use-after" USING ARG-HANDLER.
+    IF AFTER-COUNT >= MAX-USES
+        DISPLAY "necronomicon: more than 8 middlewares after" UPON SYSERR
+        STOP RUN
+    END-IF
+    ADD 1 TO AFTER-COUNT
+    MOVE ARG-HANDLER TO HANDLER-NAME
+    SET AFTER-HANDLER(AFTER-COUNT) TO ENTRY HANDLER-NAME
     GOBACK.
 
 ENTRY "nec-core-use" USING ARG-HANDLER.
@@ -615,15 +650,7 @@ RUN-SERVER.
         MOVE 1024 TO WORKERS
     END-IF
     PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
-        CALL "fork" RETURNING CALL-RESULT
-        IF RESULT = 0
-            PERFORM WORKER-MAIN
-        END-IF
-        IF RESULT < 0
-            DISPLAY "necronomicon: fork failed" UPON SYSERR
-            EXIT PERFORM
-        END-IF
-        MOVE RESULT TO WORKER-PID(WORKER-I)
+        PERFORM START-WORKER
     END-PERFORM
     MOVE WORKERS TO WORKERS-SHOWN
     MOVE CFG-PORT TO PORT-SHOWN
@@ -639,16 +666,14 @@ RUN-SERVER.
     PERFORM SUPERVISE.
 
 SUPERVISE.
-    *> SIGTERM or SIGINT stops the workers, and then the parent; a worker that
-    *> stops on its own stops the rest
+    *> SIGTERM or SIGINT stops the workers, and then the parent. A worker that
+    *> stops on its own is started again; ten in a row that last under a second
+    *> each - a port taken, say - stop everything.
     PERFORM FOREVER
         CALL "sigwaitinfo" USING BY REFERENCE SIG-SET BY VALUE 0 RETURNING CALL-RESULT
         EVALUATE RESULT
             WHEN SIG-CHLD
-                DISPLAY "necronomicon: a worker stopped; stopping" UPON SYSERR
-                PERFORM STOP-WORKERS
-                MOVE 1 TO RETURN-CODE
-                STOP RUN
+                PERFORM REPLACE-WORKERS
             WHEN SIG-TERM
             WHEN SIG-INT
                 PERFORM STOP-WORKERS
@@ -656,6 +681,57 @@ SUPERVISE.
                 STOP RUN
         END-EVALUATE
     END-PERFORM.
+
+REPLACE-WORKERS.
+    PERFORM FOREVER
+        CALL "waitpid" USING BY VALUE -1 BY REFERENCE WAIT-STATUS BY VALUE 1
+            RETURNING CALL-RESULT                *> WNOHANG
+        IF RESULT <= 0
+            EXIT PERFORM
+        END-IF
+        MOVE RESULT TO DEAD-PID
+        PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
+            IF WORKER-PID(WORKER-I) = DEAD-PID
+                EXIT PERFORM
+            END-IF
+        END-PERFORM
+        IF WORKER-I > WORKERS
+            EXIT PERFORM
+        END-IF
+        CALL "time" USING BY VALUE 0 RETURNING CALL-RESULT
+        MOVE CALL-RESULT-64 TO WALL-SECONDS
+        SUBTRACT WORKER-STARTED(WORKER-I) FROM WALL-SECONDS
+        IF WALL-SECONDS < 1
+            ADD 1 TO QUICK-STOPS
+        ELSE
+            MOVE ZERO TO QUICK-STOPS
+        END-IF
+        IF QUICK-STOPS >= 10
+            DISPLAY "necronomicon: workers keep stopping at once; stopping" UPON SYSERR
+            PERFORM STOP-WORKERS
+            MOVE 1 TO RETURN-CODE
+            STOP RUN
+        END-IF
+        MOVE DEAD-PID TO PID-SHOWN
+        DISPLAY "necronomicon: worker " FUNCTION TRIM(PID-SHOWN)
+            " stopped; starting another" UPON SYSERR
+        PERFORM START-WORKER
+    END-PERFORM.
+
+START-WORKER.
+    *> worker WORKER-I, forked: the child serves, the parent notes its pid
+    CALL "time" USING BY VALUE 0 RETURNING CALL-RESULT
+    MOVE CALL-RESULT-64 TO WORKER-STARTED(WORKER-I)
+    CALL "fork" RETURNING CALL-RESULT
+    IF RESULT = 0
+        PERFORM WORKER-MAIN
+    END-IF
+    IF RESULT < 0
+        DISPLAY "necronomicon: fork failed" UPON SYSERR
+        MOVE ZERO TO WORKER-PID(WORKER-I)
+    ELSE
+        MOVE RESULT TO WORKER-PID(WORKER-I)
+    END-IF.
 
 STOP-WORKERS.
     PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
@@ -672,6 +748,20 @@ PREPARE-TABLES.
         MOVE 16 TO HEX-OF(TABLE-I)
     END-PERFORM
     INSPECT LOWER-TABLE CONVERTING UPPER-LETTERS TO LOWER-LETTERS
+    MOVE ZERO TO TABLE-I
+    PERFORM VARYING D1 FROM 1 BY 1 UNTIL D1 > 10
+      PERFORM VARYING D2 FROM 1 BY 1 UNTIL D2 > 10
+        PERFORM VARYING D3 FROM 1 BY 1 UNTIL D3 > 10
+          PERFORM VARYING D4 FROM 1 BY 1 UNTIL D4 > 10
+            ADD 1 TO TABLE-I
+            MOVE DIGIT-CHARS(D1:1) TO QUAD(TABLE-I)(1:1)
+            MOVE DIGIT-CHARS(D2:1) TO QUAD(TABLE-I)(2:1)
+            MOVE DIGIT-CHARS(D3:1) TO QUAD(TABLE-I)(3:1)
+            MOVE DIGIT-CHARS(D4:1) TO QUAD(TABLE-I)(4:1)
+          END-PERFORM
+        END-PERFORM
+      END-PERFORM
+    END-PERFORM
     PERFORM VARYING TABLE-I FROM 0 BY 1 UNTIL TABLE-I > 9
         MOVE TABLE-I TO HEX-OF(TABLE-I + 49)
     END-PERFORM
@@ -735,9 +825,11 @@ WORKER-MAIN.
     SET ADDRESS OF SYS-ERRNO TO ERRNO-PTR
     CALL "epoll_create1" USING BY VALUE EPOLL-CLOEXEC RETURNING CALL-RESULT
     MOVE RESULT TO EPOLL-FD
+    CALL "open" USING BY REFERENCE DEV-NULL BY VALUE O-RDONLY-CLOEXEC RETURNING CALL-RESULT
+    MOVE RESULT TO SPARE-FD
     *> the connections' table, the output, the body handlers write, the timers
     MOVE 4096 TO CONN-CAP
-    MOVE 229376 TO CONN-BYTES
+    MOVE 262144 TO CONN-BYTES
     CALL "calloc" USING BY VALUE CONN-BYTES BY VALUE 1 RETURNING CALL-RESULT
     SET CONN-PTR TO CALL-RESULT
     SET ADDRESS OF CONNS TO CONN-PTR
@@ -850,27 +942,33 @@ OPEN-TLS.
     END-IF.
 
 ENSURE-CONN-ROW.
-    *> CONNS has a row for SOCK; CX is it
+    *> CONNS has a row for SOCK; CX is it. DEAD when there is no memory for it.
+    MOVE "N" TO DEAD
     MOVE SOCK TO CX
     ADD 1 TO CX
     IF CX <= CONN-CAP
         EXIT PARAGRAPH
     END-IF
     MOVE CONN-BYTES TO OLD-BYTES
-    PERFORM UNTIL CX <= CONN-CAP
-        ADD CONN-CAP TO CONN-CAP
-        ADD CONN-BYTES TO CONN-BYTES
+    MOVE CONN-CAP TO NEW-CAP
+    MOVE CONN-BYTES TO GROW-BYTES
+    PERFORM UNTIL CX <= NEW-CAP
+        ADD NEW-CAP TO NEW-CAP
+        ADD GROW-BYTES TO GROW-BYTES
     END-PERFORM
-    CALL "realloc" USING BY VALUE CONN-PTR BY VALUE CONN-BYTES RETURNING CALL-RESULT
+    CALL "realloc" USING BY VALUE CONN-PTR BY VALUE GROW-BYTES RETURNING CALL-RESULT
+    IF CALL-RESULT = NULL
+        MOVE "Y" TO DEAD
+        EXIT PARAGRAPH
+    END-IF
     SET CONN-PTR TO CALL-RESULT
     SET ADDRESS OF CONNS TO CONN-PTR
-    MOVE CONN-BYTES TO GROW-BYTES
+    MOVE NEW-CAP TO CONN-CAP
+    MOVE GROW-BYTES TO CONN-BYTES
     SUBTRACT OLD-BYTES FROM GROW-BYTES
     SET ADDRESS OF HOLD TO CONN-PTR
     CALL "memset" USING BY REFERENCE HOLD(OLD-BYTES + 1:) BY VALUE 0 BY VALUE GROW-BYTES
         RETURNING CALL-RESULT.
-
-*> ── The loop ────────────────────────────────────────────────────────────────
 
 EVENT-LOOP.
     PERFORM FOREVER
@@ -892,22 +990,17 @@ EVENT-LOOP.
             ADD 1 TO CX
             EVALUATE CN-KIND(CX)
                 WHEN "C"
-                    IF CN-STATE(CX) = "W"
-                        PERFORM SEND-PENDING
-                    ELSE
-                        PERFORM READ-REQUESTS
-                    END-IF
                 WHEN "T"
-                    EVALUATE CN-STATE(CX)
-                        WHEN "W"
+                    *> output waiting goes first; then a handshake, or requests
+                    EVALUATE TRUE
+                        WHEN CN-OUT-LEN(CX) > 0
                             PERFORM SEND-PENDING
-                        WHEN "H"
+                        WHEN CN-STATE(CX) = "H"
                             PERFORM TLS-HANDSHAKE
                         WHEN OTHER
                             PERFORM READ-REQUESTS
                     END-EVALUATE
                 WHEN "L"
-                    PERFORM ACCEPT-CONNECTION
                 WHEN "S"
                     PERFORM ACCEPT-CONNECTION
             END-EVALUATE
@@ -940,6 +1033,19 @@ ACCEPT-CONNECTION.
         RETURNING CALL-RESULT
     MOVE RESULT TO NEW-FD
     IF NEW-FD < 0
+        IF SYS-ERRNO = E-MFILE OR SYS-ERRNO = E-NFILE
+            *> out of descriptors: the listener would stay ready and the loop spin.
+            *> The spare one is given up to take the connection and close it.
+            CALL "close" USING BY VALUE SPARE-FD RETURNING CALL-RESULT
+            CALL "accept4" USING BY VALUE SOCK BY VALUE 0 BY VALUE 0 BY VALUE SOCK-NBC
+                RETURNING CALL-RESULT
+            IF RESULT >= 0
+                CALL "close" USING BY VALUE RESULT RETURNING CALL-RESULT
+            END-IF
+            CALL "open" USING BY REFERENCE DEV-NULL BY VALUE O-RDONLY-CLOEXEC
+                RETURNING CALL-RESULT
+            MOVE RESULT TO SPARE-FD
+        END-IF
         EXIT PARAGRAPH
     END-IF
     IF CN-KIND(CX) = "S"
@@ -951,9 +1057,13 @@ ACCEPT-CONNECTION.
     MOVE CN-KIND(CX) TO CH-X
     MOVE NEW-FD TO SOCK
     PERFORM ENSURE-CONN-ROW
+    IF DEAD = "Y"
+        CALL "close" USING BY VALUE NEW-FD RETURNING CALL-RESULT
+        EXIT PARAGRAPH
+    END-IF
     ADD 1 TO CN-GEN(CX)
     MOVE ZERO TO CN-NEED(CX) CN-IN-LEN(CX) CN-IN-CAP(CX) CN-OUT-LEN(CX) CN-OUT-OFF(CX)
-        CN-OUT-CAP(CX)
+        CN-OUT-CAP(CX) CN-SCAN-OFF(CX) CN-SCAN-TOTAL(CX)
     SET CN-IN-PTR(CX) CN-OUT-PTR(CX) CN-SSL(CX) TO NULL
     MOVE "N" TO CN-CLOSING(CX) CN-CONTINUED(CX)
     IF CH-X = "S"
@@ -969,12 +1079,12 @@ ACCEPT-CONNECTION.
         BY REFERENCE IN-EVENT RETURNING CALL-RESULT.
 
 TLS-HANDSHAKE.
+    *> OpenSSL's error queue is per thread: anything left in it from another
+    *> connection would make SSL_get_error report a failure here
+    CALL "ERR_clear_error" RETURNING CALL-RESULT
     CALL "SSL_do_handshake" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
     IF RESULT = 1
         MOVE "R" TO CN-STATE(CX)
-        IF TLS-WANTS-WRITE = "Y"
-            MOVE "N" TO TLS-WANTS-WRITE
-        END-IF
         MOVE SOCK TO IN-EVENT-FD
         CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
             BY REFERENCE IN-EVENT RETURNING CALL-RESULT
@@ -996,8 +1106,6 @@ TLS-HANDSHAKE.
             PERFORM CLOSE-CONNECTION
     END-EVALUATE.
 
-*> ── Reading requests ────────────────────────────────────────────────────────
-
 READ-REQUESTS.
     *> read what came, behind the start of a request kept from an earlier read
     PERFORM FOREVER
@@ -1014,8 +1122,11 @@ READ-REQUESTS.
                 CONTINUE
             WHEN IO-N = -1
                 EXIT PARAGRAPH                  *> nothing after all: kept bytes stay
+            WHEN IO-N = 0
+                PERFORM PEER-DONE               *> the peer will send no more
+                EXIT PARAGRAPH
             WHEN OTHER
-                PERFORM CLOSE-CONNECTION        *> the peer closed, or it failed
+                PERFORM CLOSE-CONNECTION        *> the connection failed
                 EXIT PARAGRAPH
         END-EVALUATE
         ADD IO-N TO BLEN
@@ -1030,8 +1141,12 @@ READ-REQUESTS.
             WHEN OTHER
                 PERFORM SERVE-BUFFER
         END-EVALUATE
+        IF DEAD = "Y"
+            PERFORM CLOSE-CONNECTION
+            EXIT PARAGRAPH
+        END-IF
         *> OpenSSL may hold records it read ahead; the socket will not say so
-        IF CN-KIND(CX) NOT = "T" OR CN-STATE(CX) NOT = "R"
+        IF CN-KIND(CX) NOT = "T" OR CN-STATE(CX) NOT = "R" OR CN-OUT-LEN(CX) > 0
             EXIT PERFORM
         END-IF
         CALL "SSL_has_pending" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
@@ -1039,6 +1154,22 @@ READ-REQUESTS.
             EXIT PERFORM
         END-IF
     END-PERFORM.
+
+PEER-DONE.
+    *> The peer sent its last byte. What it asked is still answered - a request
+    *> whose handler answers later, output still waiting - and the connection then
+    *> closes; otherwise it closes now. A second end is a reset: close.
+    IF CN-CLOSING(CX) = "N" AND (CN-STATE(CX) = "P" OR CN-OUT-LEN(CX) > 0)
+        MOVE "Y" TO CN-CLOSING(CX)
+        IF CN-OUT-LEN(CX) = 0
+            *> its end stays readable: no more reading
+            MOVE SOCK TO NO-EVENT-FD
+            CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
+                BY REFERENCE NO-EVENT RETURNING CALL-RESULT
+        END-IF
+    ELSE
+        PERFORM CLOSE-CONNECTION
+    END-IF.
 
 USE-INPUT.
     *> BUF: the connection's own buffer when it keeps the start of a request, else
@@ -1126,6 +1257,10 @@ KEEP-INPUT.
     MOVE NEW-CAP TO IO-LEN
     ADD SLACK TO IO-LEN
     CALL "malloc" USING BY VALUE IO-LEN RETURNING CALL-RESULT
+    IF CALL-RESULT = NULL
+        MOVE "Y" TO DEAD
+        EXIT PARAGRAPH
+    END-IF
     SET CN-IN-PTR(CX) TO CALL-RESULT
     SET ADDRESS OF HOLD TO CN-IN-PTR(CX)
     CALL "memcpy" USING BY REFERENCE HOLD BY REFERENCE BUF(KEEP-FROM:)
@@ -1156,6 +1291,7 @@ IO-RECV.
         END-IF
         EXIT PARAGRAPH
     END-IF
+    CALL "ERR_clear_error" RETURNING CALL-RESULT
     CALL "SSL_read" USING BY VALUE CN-SSL(CX) BY REFERENCE BUF(BLEN + 1:) BY VALUE IO-LEN
         RETURNING CALL-RESULT
     MOVE RESULT TO IO-N
@@ -1201,6 +1337,7 @@ SERVE-BUFFER.
             EXIT PERFORM
         END-IF
         MOVE "N" TO CN-CONTINUED(CX)
+        MOVE ZERO TO CN-SCAN-OFF(CX) CN-SCAN-TOTAL(CX)
         PERFORM DISPATCH
         ADD R-LEN TO P0
         IF PARKED = "Y"
@@ -1221,16 +1358,16 @@ SERVE-BUFFER.
     ELSE
         PERFORM DROP-INPUT
     END-IF
-    IF OUT-LEN > 0 AND BLOCKED = "N"
+    IF OUT-LEN > 0
         PERFORM FLUSH-OUT
     END-IF
     EVALUATE TRUE
         WHEN DEAD = "Y"
             PERFORM CLOSE-CONNECTION
-        WHEN CLOSE-AFTER = "Y" AND BLOCKED = "Y"
+        WHEN CLOSE-AFTER = "Y" AND CN-OUT-LEN(CX) > 0
             MOVE "Y" TO CN-CLOSING(CX)          *> closed once the output is out
         WHEN CLOSE-AFTER = "Y"
-            PERFORM CLOSE-CONNECTION
+            PERFORM CLOSE-GENTLY
     END-EVALUATE.
 
 *> ── HTTP/1.1 ────────────────────────────────────────────────────────────────
@@ -1407,6 +1544,9 @@ PARSE-REQUEST.
             PERFORM REFUSE-BAD-REQUEST          *> both framings: a smuggling attempt
             EXIT PARAGRAPH
         END-IF
+        IF NEC-HTTP-10
+            MOVE "Y" TO R-CLOSE                 *> RFC 9112 6.1: framing faulty, close after
+        END-IF
         PERFORM READ-CHUNKED
         EXIT PARAGRAPH
     END-IF
@@ -1519,8 +1659,9 @@ READ-HEADER.
     *> name ":" OWS value OWS, recorded in NEC-HEADER. The ones the framework reads
     *> are known by their length, then their name in the usual spelling or any case.
     MOVE P TO NAME-AT
-    PERFORM UNTIL BUF(P:1) = ":" OR BUF(P:1) = X"0A" OR BUF(P:1) = SPACE
-                  OR BUF(P:1) = X"09"
+    *> a name is visible ASCII: a space, a control byte (the LF too), DEL or a byte
+    *> past ASCII ends it, and anything but the colon then refuses the request
+    PERFORM UNTIL BUF(P:1) = ":" OR BUF(P:1) <= SPACE OR BUF(P:1) > "~"
         ADD 1 TO P
     END-PERFORM
     IF P > BLEN
@@ -1531,7 +1672,7 @@ READ-HEADER.
     MOVE P TO NAME-LEN
     SUBTRACT NAME-AT FROM NAME-LEN
     IF BUF(P:1) NOT = ":" OR NAME-LEN = 0
-        PERFORM REFUSE-BAD-REQUEST              *> no colon, or space before it
+        PERFORM REFUSE-BAD-REQUEST              *> no colon, or a byte a name cannot hold
         EXIT PARAGRAPH
     END-IF
     ADD 1 TO P
@@ -1554,15 +1695,30 @@ READ-HEADER.
     END-IF
     MOVE P TO VALUE-END
     ADD 1 TO P
+    *> the CR of the CR LF, then OWS, are not the value's; a CR anywhere else is
+    *> refused: read as a line's end by one parser and not by another, it splits
+    *> requests differently
+    IF VALUE-END > VALUE-AT
+        IF BUF(VALUE-END - 1:1) = X"0D"
+            SUBTRACT 1 FROM VALUE-END
+        END-IF
+    END-IF
     PERFORM UNTIL VALUE-END <= VALUE-AT
         IF BUF(VALUE-END - 1:1) NOT = SPACE AND BUF(VALUE-END - 1:1) NOT = X"09"
-           AND BUF(VALUE-END - 1:1) NOT = X"0D"
             EXIT PERFORM
         END-IF
         SUBTRACT 1 FROM VALUE-END
     END-PERFORM
     MOVE VALUE-END TO VALUE-LEN
     SUBTRACT VALUE-AT FROM VALUE-LEN
+    IF VALUE-LEN > 0
+        CALL "memchr" USING BY REFERENCE BUF(VALUE-AT:) BY VALUE 13 BY VALUE VALUE-LEN
+            RETURNING CALL-RESULT
+        IF CALL-RESULT NOT = NULL
+            PERFORM REFUSE-BAD-REQUEST
+            EXIT PARAGRAPH
+        END-IF
+    END-IF
     IF NEC-HEADER-COUNT >= MAX-HEADERS
         MOVE ST-431 TO R-STATUS
         PERFORM REFUSE-REQUEST
@@ -1643,6 +1799,10 @@ LOWER-VALUE.
 
 TAKE-CONTENT-LENGTH.
     *> digits; the same number when it comes twice
+    PERFORM UNTIL VALUE-LEN <= 1 OR BUF(VALUE-AT:1) NOT = "0"
+        ADD 1 TO VALUE-AT                       *> leading zeros
+        SUBTRACT 1 FROM VALUE-LEN
+    END-PERFORM
     IF VALUE-LEN = 1 AND BUF(VALUE-AT:1) >= "0" AND BUF(VALUE-AT:1) <= "9"
         MOVE BUF(VALUE-AT:1) TO CH-X            *> one digit, the usual
         MOVE ZERO TO NUM32
@@ -1688,7 +1848,8 @@ TAKE-CONTENT-LENGTH.
 READ-DIGITS.
     *> the decimal digits at BUF(Q:), up to VALUE-END: NUM, NUM-OK; Q is left past
     *> them. Nine are summed in 32 bits, where ADD is plain C; ten times a number is
-    *> its double, doubled twice, plus its double. More than nine take the long way.
+    *> taken as: double it, double that, add the number, double the sum. More than
+    *> nine digits take the long way.
     MOVE ZERO TO NUM32 DIGITS-SEEN
     MOVE "N" TO NUM-OK
     PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) < "0" OR BUF(Q:1) > "9" OR DIGITS-SEEN = 9
@@ -1717,14 +1878,13 @@ READ-DIGITS.
 
 TAKE-CONNECTION.
     *> close, keep-alive: tokens in a list, in any case
-    PERFORM LOWER-VALUE
-    MOVE ONE TO LC-I
-    PERFORM UNTIL LC-I > VALUE-LEN
+    MOVE VALUE-AT TO LC-I
+    PERFORM UNTIL LC-I >= VALUE-END
         PERFORM NEXT-TOKEN
-        IF TOK-LEN = 5 AND VALUE-LC(TOK-AT:5) = "close"
+        IF TOK-LEN = 5 AND TOK-LC(1:5) = "close"
             MOVE "Y" TO R-CLOSE
         END-IF
-        IF TOK-LEN = 10 AND VALUE-LC(TOK-AT:10) = "keep-alive"
+        IF TOK-LEN = 10 AND TOK-LC(1:10) = "keep-alive"
             MOVE "Y" TO R-KEEP
         END-IF
         PERFORM SKIP-TO-COMMA
@@ -1747,32 +1907,30 @@ TAKE-TRANSFER-ENCODING.
 TAKE-ACCEPT-ENCODING.
     *> gzip, as a coding in the list, in any case, unless its q is 0
     IF VALUE-LEN >= 4 AND BUF(VALUE-AT:4) = "gzip"
-        MOVE VALUE-LEN TO TOK-LEN                 *> the usual: "gzip, ...", "gzip"
-        IF TOK-LEN = 4 OR BUF(VALUE-AT + 4:1) = ","
-            MOVE "Y" TO NEC-ACCEPTS-GZIP
+        IF VALUE-LEN = 4 OR BUF(VALUE-AT + 4:1) = ","
+            MOVE "Y" TO NEC-ACCEPTS-GZIP          *> the usual: "gzip, ...", "gzip"
             EXIT PARAGRAPH
         END-IF
     END-IF
-    PERFORM LOWER-VALUE
-    MOVE ONE TO LC-I
-    PERFORM UNTIL LC-I > VALUE-LEN
+    MOVE VALUE-AT TO LC-I
+    PERFORM UNTIL LC-I >= VALUE-END
         PERFORM NEXT-TOKEN
-        IF TOK-LEN = 4 AND VALUE-LC(TOK-AT:4) = "gzip"
+        IF TOK-LEN = 4 AND TOK-LC(1:4) = "gzip"
             *> ;q=0, 0., 0.0, 0.00, 0.000 refuse it; any other weight takes it
             MOVE "Y" TO NEC-ACCEPTS-GZIP
-            PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = ","
-                IF VALUE-LC(LC-I:2) = "q="
+            PERFORM UNTIL LC-I >= VALUE-END OR BUF(LC-I:1) = ","
+                IF BUF(LC-I:2) = "q=" OR BUF(LC-I:2) = "Q="
                     ADD 2 TO LC-I
-                    IF VALUE-LC(LC-I:1) = "0"
+                    IF BUF(LC-I:1) = "0"
                         ADD 1 TO LC-I
-                        IF VALUE-LC(LC-I:1) = "."
+                        IF BUF(LC-I:1) = "."
                             ADD 1 TO LC-I
                         END-IF
-                        PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) NOT = "0"
+                        PERFORM UNTIL LC-I >= VALUE-END OR BUF(LC-I:1) NOT = "0"
                             ADD 1 TO LC-I
                         END-PERFORM
-                        IF LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = "," OR VALUE-LC(LC-I:1) = SPACE
-                           OR VALUE-LC(LC-I:1) = ";" OR VALUE-LC(LC-I:1) = X"09"
+                        IF LC-I >= VALUE-END OR BUF(LC-I:1) = "," OR BUF(LC-I:1) = SPACE
+                           OR BUF(LC-I:1) = ";" OR BUF(LC-I:1) = X"09"
                             MOVE "N" TO NEC-ACCEPTS-GZIP
                         END-IF
                     END-IF
@@ -1786,62 +1944,58 @@ TAKE-ACCEPT-ENCODING.
     END-PERFORM.
 
 NEXT-TOKEN.
-    *> the token at VALUE-LC(LC-I:), OWS and commas before it skipped: TOK-AT,
-    *> TOK-LEN; LC-I is left just past it
-    PERFORM UNTIL LC-I > VALUE-LEN
-                  OR (VALUE-LC(LC-I:1) NOT = SPACE AND VALUE-LC(LC-I:1) NOT = X"09"
-                      AND VALUE-LC(LC-I:1) NOT = ",")
+    *> the token at BUF(LC-I:), before VALUE-END, OWS and commas before it skipped:
+    *> TOK-AT, TOK-LEN, and its first 16 bytes lower-cased in TOK-LC; LC-I is left
+    *> just past it
+    PERFORM UNTIL LC-I >= VALUE-END
+                  OR (BUF(LC-I:1) NOT = SPACE AND BUF(LC-I:1) NOT = X"09"
+                      AND BUF(LC-I:1) NOT = ",")
         ADD 1 TO LC-I
     END-PERFORM
     MOVE LC-I TO TOK-AT
-    PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = "," OR VALUE-LC(LC-I:1) = ";"
-                  OR VALUE-LC(LC-I:1) = SPACE OR VALUE-LC(LC-I:1) = X"09"
+    PERFORM UNTIL LC-I >= VALUE-END OR BUF(LC-I:1) = "," OR BUF(LC-I:1) = ";"
+                  OR BUF(LC-I:1) = SPACE OR BUF(LC-I:1) = X"09"
         ADD 1 TO LC-I
     END-PERFORM
     MOVE LC-I TO TOK-LEN
-    SUBTRACT TOK-AT FROM TOK-LEN.
+    SUBTRACT TOK-AT FROM TOK-LEN
+    MOVE SPACES TO TOK-LC
+    PERFORM VARYING TOK-I FROM ONE BY 1 UNTIL TOK-I > TOK-LEN OR TOK-I > 16
+        MOVE BUF(TOK-AT + TOK-I - 1:1) TO CH-X
+        MOVE LOWER-TABLE(CH-N + 1:1) TO TOK-LC(TOK-I:1)
+    END-PERFORM.
 
 SKIP-TO-COMMA.
-    PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = ","
+    PERFORM UNTIL LC-I >= VALUE-END OR BUF(LC-I:1) = ","
         ADD 1 TO LC-I
     END-PERFORM.
 
 READ-CHUNKED.
     *> Chunks: a size in hex, extensions, CR LF, the data, CR LF; the last one is
     *> 0, then trailers to an empty line. First the framing is walked to see that it
-    *> is all here, then the data is moved together, in place, to make the body.
+    *> is all here - from where the walk got to on the last read, so a body that
+    *> comes in many reads is walked once - then the data is moved together, in
+    *> place, to make the body.
     MOVE P TO Q
     MOVE ZERO TO BODY-TOTAL
+    IF CN-SCAN-OFF(CX) > 0
+        MOVE P0 TO Q
+        ADD CN-SCAN-OFF(CX) TO Q
+        MOVE CN-SCAN-TOTAL(CX) TO BODY-TOTAL
+    END-IF
     PERFORM FOREVER
+        MOVE Q TO CHUNK-AT
         PERFORM READ-CHUNK-SIZE
         IF R-STATE = "C" OR Q > BLEN
             EXIT PERFORM
         END-IF
         IF CHUNK-SIZE = 0
-            *> trailers, to the empty line
-            PERFORM UNTIL Q > BLEN
-                IF BUF(Q:1) = X"0A"
-                    ADD 1 TO Q
-                    MOVE "C" TO R-STATE
-                    EXIT PERFORM
-                END-IF
-                IF BUF(Q:2) = X"0D0A"
-                    ADD 2 TO Q
-                    MOVE "C" TO R-STATE
-                    EXIT PERFORM
-                END-IF
-                PERFORM UNTIL BUF(Q:1) = X"0A"
-                    ADD 1 TO Q
-                END-PERFORM
-                ADD 1 TO Q
-            END-PERFORM
-            IF Q > BEND
-                MOVE "I" TO R-STATE             *> the LF was the scans' stop
-            END-IF
+            PERFORM READ-TRAILERS
             EXIT PERFORM
         END-IF
-        ADD CHUNK-SIZE TO BODY-TOTAL
-        IF BODY-TOTAL > CFG-MAX-BODY
+        MOVE BODY-TOTAL TO NUM32
+        ADD CHUNK-SIZE TO NUM32
+        IF NUM32 > CFG-MAX-BODY
             MOVE ST-413 TO R-STATUS
             PERFORM REFUSE-REQUEST
             EXIT PARAGRAPH
@@ -1857,12 +2011,17 @@ READ-CHUNKED.
             EXIT PARAGRAPH
         END-IF
         ADD 2 TO Q
+        MOVE NUM32 TO BODY-TOTAL
     END-PERFORM
     IF R-STATUS > 0
         EXIT PARAGRAPH
     END-IF
     IF R-STATE NOT = "C"
+        *> not all here: the next read walks on from the chunk this one stopped in
         MOVE "I" TO R-STATE
+        MOVE CHUNK-AT TO CN-SCAN-OFF(CX)
+        SUBTRACT P0 FROM CN-SCAN-OFF(CX)
+        MOVE BODY-TOTAL TO CN-SCAN-TOTAL(CX)
         PERFORM SEND-CONTINUE
         EXIT PARAGRAPH
     END-IF
@@ -1891,22 +2050,68 @@ READ-CHUNKED.
     MOVE FRAME-END TO R-LEN
     SUBTRACT P0 FROM R-LEN.
 
+READ-TRAILERS.
+    *> trailer lines, to the empty one: R-STATE C when it is here, Q left past it.
+    *> They are not kept, but they are held to the head's size.
+    PERFORM UNTIL Q > BLEN
+        IF BUF(Q:1) = X"0A"
+            ADD 1 TO Q
+            MOVE "C" TO R-STATE
+            EXIT PERFORM
+        END-IF
+        IF BUF(Q:2) = X"0D0A"
+            ADD 2 TO Q
+            MOVE "C" TO R-STATE
+            EXIT PERFORM
+        END-IF
+        MOVE BEND TO IO-LEN
+        SUBTRACT Q FROM IO-LEN
+        ADD 1 TO IO-LEN
+        CALL "memchr" USING BY REFERENCE BUF(Q:) BY VALUE 10 BY VALUE IO-LEN
+            RETURNING CALL-RESULT
+        MOVE RESULT TO Q
+        SUBTRACT BUF-PTR-LOW FROM Q
+        ADD 2 TO Q
+        MOVE Q TO NUM32
+        SUBTRACT CHUNK-AT FROM NUM32
+        IF NUM32 > MAX-HEAD
+            MOVE ST-431 TO R-STATUS
+            PERFORM REFUSE-REQUEST
+            EXIT PERFORM
+        END-IF
+    END-PERFORM
+    IF R-STATE = "C" AND Q > BEND
+        MOVE "I" TO R-STATE                     *> the LF was the scans' stop
+    END-IF.
+
 READ-CHUNK-SIZE.
-    *> a chunk's size line at BUF(Q:): CHUNK-SIZE, Q left past its LF (past the
-    *> scans' stop when not all here); a size that is not hex refuses the request
-    MOVE ZERO TO CHUNK-SIZE DIGITS-SEEN
+    *> A chunk's size line at BUF(Q:): CHUNK-SIZE, Q left past its LF (past the
+    *> scans' stop when not all here). The size is hex, leading zeros aside 7 digits
+    *> at most; extensions after it hold no control byte but HTAB and stay under
+    *> 4 KiB; the line ends in CR LF, or a bare LF as the head's lines may. Anything
+    *> else refuses the request.
+    MOVE ZERO TO CHUNK-SIZE DIGITS-SEEN SIGNIFICANT
     PERFORM FOREVER
         MOVE BUF(Q:1) TO CH-X
         MOVE HEX-OF(CH-N + 1) TO HEX-VAL
-        IF HEX-VAL > 15 OR DIGITS-SEEN > 7
+        IF HEX-VAL > 15
             EXIT PERFORM
+        END-IF
+        ADD 1 TO DIGITS-SEEN
+        IF CHUNK-SIZE > 0 OR HEX-VAL > 0
+            ADD 1 TO SIGNIFICANT
+            IF SIGNIFICANT > 7
+                MOVE ST-413 TO R-STATUS         *> 256 MiB or more in one chunk
+                PERFORM REFUSE-REQUEST
+                EXIT PARAGRAPH
+            END-IF
         END-IF
         ADD CHUNK-SIZE TO CHUNK-SIZE
         ADD CHUNK-SIZE TO CHUNK-SIZE
         ADD CHUNK-SIZE TO CHUNK-SIZE
         ADD CHUNK-SIZE TO CHUNK-SIZE
         ADD HEX-VAL TO CHUNK-SIZE
-        ADD 1 TO Q DIGITS-SEEN
+        ADD 1 TO Q
     END-PERFORM
     IF Q > BLEN
         EXIT PARAGRAPH
@@ -1915,20 +2120,35 @@ READ-CHUNK-SIZE.
         PERFORM REFUSE-BAD-REQUEST
         EXIT PARAGRAPH
     END-IF
-    IF DIGITS-SEEN > 7
-        MOVE ST-413 TO R-STATUS                    *> 256 MiB or more in one chunk
-        PERFORM REFUSE-REQUEST
-        EXIT PARAGRAPH
-    END-IF
-    *> extensions, to the line's end
     IF BUF(Q:1) NOT = X"0D" AND BUF(Q:1) NOT = X"0A" AND BUF(Q:1) NOT = ";"
        AND BUF(Q:1) NOT = SPACE AND BUF(Q:1) NOT = X"09"
         PERFORM REFUSE-BAD-REQUEST
         EXIT PARAGRAPH
     END-IF
-    PERFORM UNTIL BUF(Q:1) = X"0A"
-        ADD 1 TO Q
+    MOVE ZERO TO EXT-LEN
+    PERFORM UNTIL BUF(Q:1) = X"0D" OR BUF(Q:1) = X"0A"
+        IF (BUF(Q:1) < SPACE AND BUF(Q:1) NOT = X"09") OR BUF(Q:1) = X"7F"
+            PERFORM REFUSE-BAD-REQUEST
+            EXIT PARAGRAPH
+        END-IF
+        ADD 1 TO Q EXT-LEN
+        IF EXT-LEN > 4096
+            PERFORM REFUSE-BAD-REQUEST
+            EXIT PARAGRAPH
+        END-IF
     END-PERFORM
+    IF BUF(Q:1) = X"0D"
+        IF Q >= BLEN
+            MOVE BEND TO Q                      *> the CR came, its LF not yet
+            ADD 1 TO Q
+            EXIT PARAGRAPH
+        END-IF
+        IF BUF(Q + 1:1) NOT = X"0A"
+            PERFORM REFUSE-BAD-REQUEST          *> a CR that ends no line
+            EXIT PARAGRAPH
+        END-IF
+        ADD 1 TO Q
+    END-IF
     ADD 1 TO Q.
 
 SEND-CONTINUE.
@@ -1938,6 +2158,9 @@ SEND-CONTINUE.
         MOVE OUT-LEN TO OUT-NEED
         ADD 25 TO OUT-NEED
         PERFORM ENSURE-OUT
+        IF DEAD = "Y"
+            EXIT PARAGRAPH
+        END-IF
         MOVE CONTINUE-LINE TO OUTB(OUT-LEN + 1:25)
         ADD 25 TO OUT-LEN
     END-IF.
@@ -1976,7 +2199,16 @@ DISPATCH.
         PERFORM PARK
         EXIT PARAGRAPH
     END-IF
+    PERFORM RUN-AFTER
     PERFORM FINISH-RESPONSE.
+
+RUN-AFTER.
+    *> the middlewares after the handler, in the order they were added: each may
+    *> change the response before it is written
+    PERFORM VARYING MW-I FROM ONE BY 1 UNTIL MW-I > AFTER-COUNT
+        SET CUR-HANDLER TO AFTER-HANDLER(MW-I)
+        CALL CUR-HANDLER USING NEC-CTX
+    END-PERFORM.
 
 RESET-RESPONSE.
     MOVE STATUS-200 TO NEC-STATUS
@@ -2050,7 +2282,8 @@ MATCH-PATH.
     END-IF.
 
 BIND-ARGS.
-    *> the route's {params}, then its ?names from the query
+    *> the route's {params}, then its ?names: the query read once, each pair
+    *> bound to the ?name it has, the first one only
     MOVE RT-PARAM-COUNT(RX-FOUND) TO NEC-ARG-COUNT
     ADD RT-QCOUNT(RX-FOUND) TO NEC-ARG-COUNT
     PERFORM VARYING ARG-I FROM ONE BY 1 UNTIL ARG-I > CAP-COUNT
@@ -2061,60 +2294,49 @@ BIND-ARGS.
     IF RT-QCOUNT(RX-FOUND) = 0
         EXIT PARAGRAPH
     END-IF
-    PERFORM SPLIT-QUERY
-    PERFORM VARYING QN-I FROM ONE BY 1 UNTIL QN-I > RT-QCOUNT(RX-FOUND)
-        MOVE CAP-COUNT TO ARG-I
-        ADD QN-I TO ARG-I
+    PERFORM UNTIL ARG-I > NEC-ARG-COUNT
         MOVE ZERO TO NEC-ARG-AT(ARG-I) NEC-ARG-LEN(ARG-I) NEC-ARG-NUM(ARG-I)
         MOVE SPACE TO NEC-ARG-KIND(ARG-I)
-        MOVE RT-QNAME-LEN(RX-FOUND, QN-I) TO IO-LEN
-        PERFORM VARYING QP-I FROM ONE BY 1 UNTIL QP-I > QP-COUNT
-            IF QP-NAME-LEN(QP-I) = IO-LEN
-                MOVE QP-NAME-AT(QP-I) TO Q
-                MOVE ONE TO PAT-J
-                PERFORM UNTIL PAT-J > IO-LEN
-                    IF BUF(Q:1) NOT = RT-QNAME(RX-FOUND, QN-I)(PAT-J:1)
-                        EXIT PERFORM
+        ADD 1 TO ARG-I
+    END-PERFORM
+    IF NEC-QUERY-AT = 0
+        EXIT PARAGRAPH
+    END-IF
+    MOVE NEC-QUERY-AT TO QS
+    MOVE NEC-QUERY-AT TO QUERY-END
+    ADD NEC-QUERY-LEN TO QUERY-END
+    PERFORM UNTIL QS >= QUERY-END
+        MOVE QS TO NAME-AT
+        PERFORM UNTIL QS >= QUERY-END OR BUF(QS:1) = "=" OR BUF(QS:1) = "&"
+            ADD 1 TO QS
+        END-PERFORM
+        MOVE QS TO NAME-LEN
+        SUBTRACT NAME-AT FROM NAME-LEN
+        IF QS < QUERY-END AND BUF(QS:1) = "="
+            ADD 1 TO QS
+        END-IF
+        MOVE QS TO VALUE-AT
+        PERFORM UNTIL QS >= QUERY-END OR BUF(QS:1) = "&"
+            ADD 1 TO QS
+        END-PERFORM
+        PERFORM VARYING QN-I FROM ONE BY 1 UNTIL QN-I > RT-QCOUNT(RX-FOUND)
+            IF RT-QNAME-LEN(RX-FOUND, QN-I) = NAME-LEN
+               AND BUF(NAME-AT:1) = RT-QNAME(RX-FOUND, QN-I)(1:1)
+                IF NAME-LEN = 1
+                   OR BUF(NAME-AT:NAME-LEN) = RT-QNAME(RX-FOUND, QN-I)(1:NAME-LEN)
+                    MOVE CAP-COUNT TO ARG-I
+                    ADD QN-I TO ARG-I
+                    IF NEC-ARG-KIND(ARG-I) = SPACE
+                        MOVE VALUE-AT TO NEC-ARG-AT(ARG-I)
+                        MOVE QS TO NEC-ARG-LEN(ARG-I)
+                        SUBTRACT VALUE-AT FROM NEC-ARG-LEN(ARG-I)
+                        PERFORM READ-ARG
                     END-IF
-                    ADD 1 TO Q PAT-J
-                END-PERFORM
-                IF PAT-J > IO-LEN
-                    MOVE QP-VALUE-AT(QP-I) TO NEC-ARG-AT(ARG-I)
-                    MOVE QP-VALUE-LEN(QP-I) TO NEC-ARG-LEN(ARG-I)
-                    PERFORM READ-ARG
                     EXIT PERFORM
                 END-IF
             END-IF
         END-PERFORM
-    END-PERFORM.
-
-SPLIT-QUERY.
-    *> the query's name=value pairs, & between them
-    MOVE ZERO TO QP-COUNT
-    IF NEC-QUERY-AT = 0
-        EXIT PARAGRAPH
-    END-IF
-    MOVE NEC-QUERY-AT TO Q
-    MOVE NEC-QUERY-AT TO VALUE-END
-    ADD NEC-QUERY-LEN TO VALUE-END
-    PERFORM UNTIL Q >= VALUE-END OR QP-COUNT >= 32
-        ADD 1 TO QP-COUNT
-        MOVE Q TO QP-NAME-AT(QP-COUNT)
-        PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) = "=" OR BUF(Q:1) = "&"
-            ADD 1 TO Q
-        END-PERFORM
-        MOVE Q TO QP-NAME-LEN(QP-COUNT)
-        SUBTRACT QP-NAME-AT(QP-COUNT) FROM QP-NAME-LEN(QP-COUNT)
-        IF Q < VALUE-END AND BUF(Q:1) = "="
-            ADD 1 TO Q
-        END-IF
-        MOVE Q TO QP-VALUE-AT(QP-COUNT)
-        PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) = "&"
-            ADD 1 TO Q
-        END-PERFORM
-        MOVE Q TO QP-VALUE-LEN(QP-COUNT)
-        SUBTRACT QP-VALUE-AT(QP-COUNT) FROM QP-VALUE-LEN(QP-COUNT)
-        ADD 1 TO Q
+        ADD 1 TO QS
     END-PERFORM.
 
 READ-ARG.
@@ -2176,6 +2398,9 @@ FINISH-RESPONSE.
     ADD NEC-HEADERS-LEN TO OUT-NEED
     ADD BODY-LEN TO OUT-NEED
     PERFORM ENSURE-OUT
+    IF DEAD = "Y"
+        EXIT PARAGRAPH
+    END-IF
     MOVE OUT-LEN TO W
     ADD 1 TO W
     *> the status line
@@ -2322,9 +2547,15 @@ WRITE-OWN-TYPE.
 WRITE-NUMBER.
     *> NUM32, not negative, in decimal at OUTB(W:); W left past it. Each digit is
     *> how many times its power of ten can be taken away.
-    IF NUM32 < 10
-        MOVE DIGIT-CHARS(NUM32 + 1:1) TO OUTB(W:1)
-        ADD 1 TO W
+    IF NUM32 < 10000
+        EVALUATE TRUE
+            WHEN NUM32 < 10   MOVE ONE TO ND
+            WHEN NUM32 < 100  MOVE TWO TO ND
+            WHEN NUM32 < 1000 MOVE THREE TO ND
+            WHEN OTHER        MOVE FOUR TO ND
+        END-EVALUATE
+        MOVE QUAD(NUM32 + 1)(5 - ND:ND) TO OUTB(W:ND)
+        ADD ND TO W
         EXIT PARAGRAPH
     END-IF
     MOVE "N" TO STARTED
@@ -2371,24 +2602,35 @@ ANSWER-REFUSAL.
     PERFORM FINISH-RESPONSE.
 
 ENSURE-OUT.
-    *> OUTB has room for OUT-NEED bytes
+    *> OUTB has room for OUT-NEED bytes; DEAD when there is no memory for it
     IF OUT-NEED <= OUT-CAP
         EXIT PARAGRAPH
     END-IF
-    PERFORM UNTIL OUT-CAP >= OUT-NEED
-        ADD OUT-CAP TO OUT-CAP
+    MOVE OUT-CAP TO NEW-CAP
+    PERFORM UNTIL NEW-CAP >= OUT-NEED
+        ADD NEW-CAP TO NEW-CAP
     END-PERFORM
-    COMPUTE IO-LEN = OUT-CAP + SLACK
+    MOVE NEW-CAP TO IO-LEN
+    ADD SLACK TO IO-LEN
     CALL "realloc" USING BY VALUE OUT-PTR BY VALUE IO-LEN RETURNING CALL-RESULT
+    IF CALL-RESULT = NULL
+        MOVE "Y" TO DEAD
+        EXIT PARAGRAPH
+    END-IF
+    MOVE NEW-CAP TO OUT-CAP
     SET OUT-PTR TO CALL-RESULT
     SET ADDRESS OF OUTB TO OUT-PTR.
 
-*> ── Sending ─────────────────────────────────────────────────────────────────
-
 FLUSH-OUT.
-    *> send OUTB(1:OUT-LEN); what the socket does not take now is kept, and the
-    *> connection waits to be writable instead of being read
+    *> OUTB(1:OUT-LEN) to the socket. Behind output already waiting it waits too,
+    *> in order; what the socket does not take now waits for it to be writable,
+    *> and the connection is not read meanwhile.
     MOVE ZERO TO SENT
+    IF CN-OUT-LEN(CX) > 0
+        PERFORM HOLD-OUTPUT
+        MOVE ZERO TO OUT-LEN
+        EXIT PARAGRAPH
+    END-IF
     PERFORM UNTIL SENT >= OUT-LEN
         MOVE OUT-LEN TO IO-LEN
         SUBTRACT SENT FROM IO-LEN
@@ -2429,6 +2671,7 @@ IO-SEND.
         END-IF
         EXIT PARAGRAPH
     END-IF
+    CALL "ERR_clear_error" RETURNING CALL-RESULT
     CALL "SSL_write" USING BY VALUE CN-SSL(CX) BY VALUE SRC-PTR BY VALUE IO-LEN
         RETURNING CALL-RESULT
     MOVE RESULT TO IO-N
@@ -2443,38 +2686,54 @@ IO-SEND.
     END-IF.
 
 HOLD-OUTPUT.
-    *> OUTB(SENT + 1:) waits in the connection's own buffer until it can be written
+    *> OUTB(SENT + 1:) joins the output the connection keeps, after what is there:
+    *> OpenSSL takes a write retried with more data, from another address
     MOVE OUT-LEN TO KEEP-LEN
     SUBTRACT SENT FROM KEEP-LEN
-    IF CN-OUT-PTR(CX) = NULL
-        COMPUTE IO-LEN = KEEP-LEN + SLACK
-        CALL "malloc" USING BY VALUE IO-LEN RETURNING CALL-RESULT
-        SET CN-OUT-PTR(CX) TO CALL-RESULT
-        MOVE KEEP-LEN TO CN-OUT-CAP(CX)
-    ELSE
-        IF KEEP-LEN > CN-OUT-CAP(CX)
-            COMPUTE IO-LEN = KEEP-LEN + SLACK
+    IF CN-OUT-OFF(CX) > 0
+        *> what was already sent leaves the front
+        MOVE CN-OUT-LEN(CX) TO IO-LEN
+        SUBTRACT CN-OUT-OFF(CX) FROM IO-LEN
+        IF IO-LEN > 0
+            SET ADDRESS OF HOLD TO CN-OUT-PTR(CX)
+            SET SRC-PTR TO CN-OUT-PTR(CX)
+            SET SRC-PTR UP BY CN-OUT-OFF(CX)
+            CALL "memmove" USING BY REFERENCE HOLD BY VALUE SRC-PTR BY VALUE IO-LEN
+                RETURNING CALL-RESULT
+        END-IF
+        MOVE IO-LEN TO CN-OUT-LEN(CX)
+        MOVE ZERO TO CN-OUT-OFF(CX)
+    END-IF
+    MOVE CN-OUT-LEN(CX) TO NEW-CAP
+    ADD KEEP-LEN TO NEW-CAP
+    IF NEW-CAP > CN-OUT-CAP(CX)
+        MOVE NEW-CAP TO IO-LEN
+        ADD SLACK TO IO-LEN
+        IF CN-OUT-PTR(CX) = NULL
+            CALL "malloc" USING BY VALUE IO-LEN RETURNING CALL-RESULT
+        ELSE
             CALL "realloc" USING BY VALUE CN-OUT-PTR(CX) BY VALUE IO-LEN
                 RETURNING CALL-RESULT
-            SET CN-OUT-PTR(CX) TO CALL-RESULT
-            MOVE KEEP-LEN TO CN-OUT-CAP(CX)
         END-IF
+        IF CALL-RESULT = NULL
+            MOVE "Y" TO DEAD
+            EXIT PARAGRAPH
+        END-IF
+        SET CN-OUT-PTR(CX) TO CALL-RESULT
+        MOVE NEW-CAP TO CN-OUT-CAP(CX)
     END-IF
     SET ADDRESS OF HOLD TO CN-OUT-PTR(CX)
-    CALL "memcpy" USING BY REFERENCE HOLD BY REFERENCE OUTB(SENT + 1:) BY VALUE KEEP-LEN
-        RETURNING CALL-RESULT
-    MOVE KEEP-LEN TO CN-OUT-LEN(CX)
-    MOVE ZERO TO CN-OUT-OFF(CX)
+    CALL "memcpy" USING BY REFERENCE HOLD(CN-OUT-LEN(CX) + 1:) BY REFERENCE OUTB(SENT + 1:)
+        BY VALUE KEEP-LEN RETURNING CALL-RESULT
+    ADD KEEP-LEN TO CN-OUT-LEN(CX)
     MOVE "Y" TO BLOCKED
-    IF CN-STATE(CX) NOT = "P"
-        MOVE "W" TO CN-STATE(CX)
-    END-IF
     MOVE SOCK TO OUT-EVENT-FD
     CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
         BY REFERENCE OUT-EVENT RETURNING CALL-RESULT.
 
 SEND-PENDING.
-    *> the connection is writable again: send what it kept, then read it again
+    *> the connection is writable again: what it kept goes out, then it is read
+    *> again - unless its handler is still to answer
     PERFORM UNTIL CN-OUT-OFF(CX) >= CN-OUT-LEN(CX)
         MOVE CN-OUT-LEN(CX) TO IO-LEN
         SUBTRACT CN-OUT-OFF(CX) FROM IO-LEN
@@ -2497,17 +2756,22 @@ SEND-PENDING.
         SET CN-OUT-PTR(CX) TO NULL
         MOVE ZERO TO CN-OUT-CAP(CX)
     END-IF
-    IF CN-CLOSING(CX) = "Y"
-        PERFORM CLOSE-CONNECTION
+    IF CN-CLOSING(CX) = "Y" AND CN-STATE(CX) NOT = "P"
+        PERFORM CLOSE-GENTLY
         EXIT PARAGRAPH
     END-IF
-    MOVE "R" TO CN-STATE(CX)
+    IF CN-CLOSING(CX) = "Y"
+        *> the peer is done sending: wait for the handler without reading
+        MOVE SOCK TO NO-EVENT-FD
+        CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
+            BY REFERENCE NO-EVENT RETURNING CALL-RESULT
+        EXIT PARAGRAPH
+    END-IF
     MOVE SOCK TO IN-EVENT-FD
     CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
         BY REFERENCE IN-EVENT RETURNING CALL-RESULT
-    *> requests that came while it waited
-    IF CN-IN-LEN(CX) > 0
-        PERFORM SERVE-KEPT
+    IF CN-STATE(CX) NOT = "P"
+        PERFORM SERVE-WAITING
     END-IF.
 
 SERVE-KEPT.
@@ -2522,11 +2786,30 @@ SERVE-KEPT.
     END-IF
     PERFORM SERVE-BUFFER.
 
+SERVE-WAITING.
+    *> requests that came while the connection waited - for its handler, or to be
+    *> writable: kept in its buffer, or, over TLS, read ahead by OpenSSL, which
+    *> epoll does not see
+    IF CN-KIND(CX) = "T"
+        CALL "SSL_has_pending" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        IF RESULT NOT = 0
+            PERFORM READ-REQUESTS
+            EXIT PARAGRAPH
+        END-IF
+    END-IF
+    IF CN-IN-LEN(CX) > 0
+        PERFORM SERVE-KEPT
+    END-IF.
+
 CLOSE-CONNECTION.
     IF CN-SSL(CX) NOT = NULL
-        CALL "SSL_shutdown" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        CALL "ERR_clear_error" RETURNING CALL-RESULT
+        IF CN-STATE(CX) NOT = "H"
+            CALL "SSL_shutdown" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        END-IF
         CALL "SSL_free" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
         SET CN-SSL(CX) TO NULL
+        CALL "ERR_clear_error" RETURNING CALL-RESULT
     END-IF
     CALL "close" USING BY VALUE SOCK RETURNING CALL-RESULT
     PERFORM DROP-INPUT
@@ -2535,10 +2818,31 @@ CLOSE-CONNECTION.
         SET CN-OUT-PTR(CX) TO NULL
     END-IF
     MOVE ZERO TO CN-OUT-LEN(CX) CN-OUT-OFF(CX) CN-OUT-CAP(CX) CN-NEED(CX)
+        CN-SCAN-OFF(CX) CN-SCAN-TOTAL(CX)
     MOVE LOW-VALUE TO CN-KIND(CX) CN-STATE(CX)
     ADD 1 TO CN-GEN(CX).                        *> its timers are stale now
 
-*> ── Answering later ─────────────────────────────────────────────────────────
+CLOSE-GENTLY.
+    *> The server's own close, after its last response. Input the peer sent that
+    *> was never read would make close() send a reset, which can destroy that
+    *> response before the peer reads it: the write side is shut first, and what
+    *> is already there is read and dropped.
+    IF CN-SSL(CX) NOT = NULL
+        CALL "ERR_clear_error" RETURNING CALL-RESULT
+        CALL "SSL_shutdown" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        CALL "SSL_free" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        SET CN-SSL(CX) TO NULL
+        CALL "ERR_clear_error" RETURNING CALL-RESULT
+    END-IF
+    CALL "shutdown" USING BY VALUE SOCK BY VALUE 1 RETURNING CALL-RESULT
+    PERFORM 4 TIMES
+        CALL "syscall" USING BY VALUE SYS-RECVFROM BY VALUE SOCK BY REFERENCE RBUF
+            BY VALUE RBUF-SIZE BY VALUE 0 BY VALUE 0 BY VALUE 0 RETURNING CALL-RESULT
+        IF RESULT <= 0
+            EXIT PERFORM
+        END-IF
+    END-PERFORM
+    PERFORM CLOSE-CONNECTION.
 
 PARK.
     *> the handler called nec-sleep: the connection waits, its requests behind it
@@ -2548,6 +2852,9 @@ PARK.
     MOVE NOW-SEC TO TM-SEC(TI)
     MOVE NOW-NSEC TO TM-NSEC(TI)
     MOVE NEC-SLEEP-MS TO MS-LEFT
+    IF MS-LEFT > MAX-SLEEP-MS
+        MOVE MAX-SLEEP-MS TO MS-LEFT            *> 23 days, as long as a deadline goes
+    END-IF
     IF MS-LEFT >= 100000
         DIVIDE MS-LEFT BY 1000 GIVING MS-SECONDS REMAINDER MS-LEFT
         ADD MS-SECONDS TO TM-SEC(TI)
@@ -2583,13 +2890,16 @@ PARK.
     MOVE "Y" TO PARKED.
 
 RUN-TIMERS.
-    *> every timer whose time is up, earliest first
+    *> every timer whose time is up, earliest first. The clock is read once for
+    *> the pass, so a handler that sleeps again is called again on a later one.
     PERFORM READ-CLOCK
+    MOVE NOW-SEC TO PASS-SEC
+    MOVE NOW-NSEC TO PASS-NSEC
     PERFORM UNTIL TM-ROOT = 0
-        IF TM-SEC(TM-ROOT) > NOW-SEC
+        IF TM-SEC(TM-ROOT) > PASS-SEC
             EXIT PERFORM
         END-IF
-        IF TM-SEC(TM-ROOT) = NOW-SEC AND TM-NSEC(TM-ROOT) > NOW-NSEC
+        IF TM-SEC(TM-ROOT) = PASS-SEC AND TM-NSEC(TM-ROOT) > PASS-NSEC
             EXIT PERFORM
         END-IF
         MOVE TM-ROOT TO TI
@@ -2613,8 +2923,8 @@ RUN-TIMERS.
     END-PERFORM.
 
 RESUME-HANDLER.
-    *> the handler again, with what it kept; then its response, and the requests
-    *> that waited behind it
+    *> the handler again, with what it kept; then its response, behind any output
+    *> still waiting, and the requests that waited behind it
     MOVE SAVED-METHOD TO NEC-METHOD
     MOVE SAVED-VERSION TO NEC-VERSION
     MOVE SAVED-GZIP TO NEC-ACCEPTS-GZIP
@@ -2634,19 +2944,24 @@ RESUME-HANDLER.
     END-IF
     MOVE ZERO TO OUT-LEN
     MOVE "N" TO DEAD BLOCKED
+    PERFORM RUN-AFTER
     PERFORM FINISH-RESPONSE
-    PERFORM FLUSH-OUT
+    IF DEAD = "N"
+        PERFORM FLUSH-OUT
+    END-IF
     EVALUATE TRUE
         WHEN DEAD = "Y"
             PERFORM CLOSE-CONNECTION
-        WHEN R-CLOSE = "Y" OR NEC-CLOSE = "Y"
-            IF BLOCKED = "Y"
+        WHEN R-CLOSE = "Y" OR NEC-CLOSE = "Y" OR CN-CLOSING(CX) = "Y"
+            IF CN-OUT-LEN(CX) > 0
                 MOVE "Y" TO CN-CLOSING(CX)
             ELSE
-                PERFORM CLOSE-CONNECTION
+                PERFORM CLOSE-GENTLY
             END-IF
-        WHEN BLOCKED = "N" AND CN-IN-LEN(CX) > 0
-            PERFORM SERVE-KEPT
+        WHEN CN-OUT-LEN(CX) > 0
+            CONTINUE                            *> sent first; the rest after
+        WHEN OTHER
+            PERFORM SERVE-WAITING
     END-EVALUATE.
 
 READ-CLOCK.

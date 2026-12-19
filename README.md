@@ -51,6 +51,9 @@ END PROGRAM sum.
   each taking one segment, then the `?names` of query parameters to bind. The first
   route with the method and path wins; a path with no route for its method gets 405,
   no route at all 404. `HEAD` takes a `GET` route.
+- **Middleware.** Programs before the route (`nec-use`), which may answer and end the
+  request there, and after the handler (`nec-use-after`), which may change the
+  response; gzip is one of the latter, built in.
 - **Answering later.** A handler that calls `nec-sleep` returns at once; the
   connection waits, and so do requests pipelined behind it, and the handler is called
   again when the time is up. Deadlines sit in a pairing heap, and the loop's wait
@@ -74,13 +77,15 @@ application links it:
 
 ```sh
 make
-cobc -x -free -O2 -fstatic-call -I copy -o hello examples/hello/hello.cob \
-     build/libnecronomicon.a -ldeflate -lssl -lcrypto
+cobc -x -free -O2 -fstatic-call -I copy -A -fno-tree-slp-vectorize -o hello \
+     examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
 ./hello
 ```
 
-`-fstatic-call` makes each `CALL` a plain C call. On Debian 13: `gnucobol3`,
-`libssl-dev`, `libdeflate-dev`.
+`-fstatic-call` makes each `CALL` a plain C call. `-A -fno-tree-slp-vectorize` keeps
+gcc from vectorizing the stores cobc makes before every `CALL` and sinking them into
+the jump every `PERFORM` returns through: with it, a request costs 15-20% fewer
+instructions. On Debian 13: `gnucobol3`, `libssl-dev`, `libdeflate-dev`.
 
 ## API
 
@@ -90,6 +95,7 @@ Starting, before `nec-run`:
 |---|---|
 | `nec-route` method pattern handler | `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` or `*`; a pattern such as `/users/{id}/posts?page&size`; a program's name |
 | `nec-use` handler | a program called with `NEC-CTX` before any route; setting `NEC-ANSWERED` ends the request there |
+| `nec-use-after` handler | a program called with `NEC-CTX` after the handler, before the response is written |
 | `nec-listen` port | the plain port: 8080 unless set, 0 for none |
 | `nec-listen-tls` port cert key | a TLS port, with PEM files |
 | `nec-gzip` level | libdeflate's level, 1 to 12; 0 is off |
@@ -114,6 +120,8 @@ A handler is a program called with `NEC-CTX` (`copy/necronomicon.cpy`):
 | `nec-write-text` ctx text | a literal or field, whole |
 | `nec-write-int` ctx int | a `BINARY-LONG`, in decimal |
 | `nec-write-num` ctx num | a `BINARY-DOUBLE`, in decimal |
+| `nec-write-file` ctx path | a file's bytes; 404 when it cannot be read |
+| `nec-json-body` ctx doc | the body, parsed into a JSON document |
 | `nec-header` ctx name value | a response header |
 | `nec-find-header` ctx name at len | a request header's value, in any case of its name |
 | `nec-to-int` text len int ok | a whole number from bytes, into a `BINARY-LONG` |
@@ -144,7 +152,7 @@ there.
 ## Tests
 
 ```sh
-python3 tests/http/run.py build/hello                       # HTTP/1.1, 39 checks
+python3 tests/http/run.py build/testapp                     # HTTP/1.1 and TLS, 59 checks
 sh tests/json/build.sh && python3 tests/json/run.py --httparena ../HttpArena
 ```
 
@@ -167,6 +175,7 @@ too:
   (`cob_module_global_enter`); a `CALL` into C, a few.
 - `INSPECT` and intrinsic functions go through libcob too: an `INSPECT ... TALLYING`
   of a 256-byte field compares at every position, for every pattern.
+- Build with `-A -fno-tree-slp-vectorize` (see Building).
 
 ## Limits
 

@@ -2,8 +2,8 @@
 *> nec-api - what a handler calls: add to the body, a number, a header; read a
 *> number from bytes, a request's header; answer later.
 *>
-*> Numbers are BINARY-DOUBLE, lengths and milliseconds BINARY-LONG, all passed
-*> BY REFERENCE, the COBOL default.
+*> -int numbers are BINARY-LONG, -num ones and milliseconds BINARY-DOUBLE, lengths
+*> BINARY-LONG; all passed BY REFERENCE, the COBOL default.
 
 *> nec-write ctx data len: len bytes of data to the end of the body.
 *> nec-write-int ctx int: int, a BINARY-LONG, in decimal, to the body.
@@ -31,8 +31,21 @@ WORKING-STORAGE SECTION.
 01 POWER-I                 BINARY-LONG.
 01 ONE                     BINARY-LONG VALUE 1.
 01 SIZE-4096               BINARY-LONG VALUE 4096.
+01 STATUS-500              BINARY-SHORT UNSIGNED VALUE 500.
 01 STARTED                 PIC X.
 01 DIGIT-CHARS             PIC X(10) VALUE "0123456789".
+01 QUAD-TABLE.
+   05 QUAD                 PIC X(4) OCCURS 10000.
+01 SET-UP-DONE             PIC X VALUE "N".
+01 ND                      BINARY-LONG.
+01 ONE-L                   BINARY-LONG VALUE 1.
+01 TWO-L                   BINARY-LONG VALUE 2.
+01 THREE-L                 BINARY-LONG VALUE 3.
+01 FOUR-L                  BINARY-LONG VALUE 4.
+01 D1                      BINARY-LONG.
+01 D2                      BINARY-LONG.
+01 D3                      BINARY-LONG.
+01 D4                      BINARY-LONG.
 01 POWERS-LIST.
    05 FILLER BINARY-DOUBLE VALUE 1000000000000000000.
    05 FILLER BINARY-DOUBLE VALUE 100000000000000000.
@@ -95,6 +108,29 @@ ENTRY "nec-write-num" USING NEC-CTX W-NUM.
 
 WRITE-N.
     MOVE ZERO TO T
+    IF SET-UP-DONE NOT = "Y"
+        PERFORM SET-UP-QUAD
+    END-IF
+    IF N >= 0 AND N < 10000
+        MOVE NS-LEN OF NEC-OUT TO NEED
+        ADD 16 TO NEED
+        IF NEED > NS-CAP OF NEC-OUT
+            PERFORM GROW-BODY
+            IF NEED > NS-CAP OF NEC-OUT
+                EXIT PARAGRAPH
+            END-IF
+        END-IF
+        SET ADDRESS OF SINK-BYTES TO NS-PTR OF NEC-OUT
+        EVALUATE TRUE
+            WHEN N-LOW < 10   MOVE ONE-L TO ND
+            WHEN N-LOW < 100  MOVE TWO-L TO ND
+            WHEN N-LOW < 1000 MOVE THREE-L TO ND
+            WHEN OTHER        MOVE FOUR-L TO ND
+        END-EVALUATE
+        MOVE QUAD(N-LOW + 1)(5 - ND:ND) TO SINK-BYTES(NS-LEN OF NEC-OUT + 1:ND)
+        ADD ND TO NS-LEN OF NEC-OUT
+        EXIT PARAGRAPH
+    END-IF
     IF N >= 0 AND N < 2147483648
         *> the usual: 32 bits, where SUBTRACT is plain C, written straight into the
         *> body from the number's highest power of ten down
@@ -102,6 +138,9 @@ WRITE-N.
         ADD 16 TO NEED
         IF NEED > NS-CAP OF NEC-OUT
             PERFORM GROW-BODY
+            IF NEED > NS-CAP OF NEC-OUT
+                EXIT PARAGRAPH
+            END-IF
         END-IF
         SET ADDRESS OF SINK-BYTES TO NS-PTR OF NEC-OUT
         MOVE NS-LEN OF NEC-OUT TO T
@@ -157,6 +196,24 @@ WRITE-N.
     MOVE T TO ADD-LEN
     PERFORM ADD-BYTES-TO-BODY.
 
+SET-UP-QUAD.
+    MOVE ZERO TO T
+    PERFORM VARYING D1 FROM 1 BY 1 UNTIL D1 > 10
+      PERFORM VARYING D2 FROM 1 BY 1 UNTIL D2 > 10
+        PERFORM VARYING D3 FROM 1 BY 1 UNTIL D3 > 10
+          PERFORM VARYING D4 FROM 1 BY 1 UNTIL D4 > 10
+            ADD 1 TO T
+            MOVE DIGIT-CHARS(D1:1) TO QUAD(T)(1:1)
+            MOVE DIGIT-CHARS(D2:1) TO QUAD(T)(2:1)
+            MOVE DIGIT-CHARS(D3:1) TO QUAD(T)(3:1)
+            MOVE DIGIT-CHARS(D4:1) TO QUAD(T)(4:1)
+          END-PERFORM
+        END-PERFORM
+      END-PERFORM
+    END-PERFORM
+    MOVE ZERO TO T
+    MOVE "Y" TO SET-UP-DONE.
+
 ADD-BYTES-TO-BODY.
     IF ADD-LEN <= 0
         EXIT PARAGRAPH
@@ -165,6 +222,9 @@ ADD-BYTES-TO-BODY.
     ADD ADD-LEN TO NEED
     IF NEED > NS-CAP OF NEC-OUT
         PERFORM GROW-BODY
+        IF NEED > NS-CAP OF NEC-OUT
+            EXIT PARAGRAPH
+        END-IF
     END-IF
     SET ADDRESS OF SINK-BYTES TO NS-PTR OF NEC-OUT
     SET ADDRESS OF ADD-BYTES TO ADD-PTR
@@ -182,6 +242,13 @@ GROW-BODY.
         ADD NEW-CAP TO NEW-CAP
     END-PERFORM
     CALL "realloc" USING BY VALUE NS-PTR OF NEC-OUT BY VALUE NEW-CAP RETURNING CALL-RESULT
+    IF CALL-RESULT = NULL
+        *> no memory: the body stops growing, and the response becomes a 500
+        MOVE STATUS-500 TO NEC-STATUS
+        MOVE "Y" TO NEC-CLOSE
+        MOVE NS-CAP OF NEC-OUT TO NEED
+        EXIT PARAGRAPH
+    END-IF
     SET NS-PTR OF NEC-OUT TO CALL-RESULT
     MOVE NEW-CAP TO NS-CAP OF NEC-OUT.
 END PROGRAM nec-write.
@@ -229,8 +296,8 @@ PROCEDURE DIVISION USING N-TEXT N-LEN N-NUM N-OK.
         MOVE "Y" TO IS-NEG
         ADD 1 TO Q
     END-IF
-    *> nine digits in 32 bits, where ADD is plain C: ten times a number is its
-    *> double, doubled twice, plus its double
+    *> nine digits in 32 bits, where ADD is plain C: ten times a number is taken as
+    *> double it, double that, add the number, double the sum
     PERFORM UNTIL Q > N-LEN OR N-TEXT(Q:1) < "0" OR N-TEXT(Q:1) > "9" OR DIGITS-SEEN = 9
         MOVE N32 TO N32-COPY
         ADD N32 TO N32
@@ -350,6 +417,7 @@ WORKING-STORAGE SECTION.
 01 NAME-LEN                BINARY-LONG.
 01 VALUE-LEN               BINARY-LONG.
 01 H-AT                    BINARY-LONG.
+01 TALLY-N                 BINARY-LONG.
 LINKAGE SECTION.
 COPY "necronomicon.cpy".
 01 H-NAME                  PIC X ANY LENGTH.
@@ -357,6 +425,15 @@ COPY "necronomicon.cpy".
 PROCEDURE DIVISION USING NEC-CTX H-NAME H-VALUE.
     MOVE FUNCTION LENGTH(H-NAME) TO NAME-LEN
     MOVE FUNCTION LENGTH(H-VALUE) TO VALUE-LEN
+    *> a CR or LF would end the header early, and start another of the sender's
+    *> choosing: such a header is not added
+    MOVE ZERO TO TALLY-N
+    INSPECT H-NAME TALLYING TALLY-N FOR ALL X"0D" ALL X"0A"
+    INSPECT H-VALUE TALLYING TALLY-N FOR ALL X"0D" ALL X"0A"
+    IF TALLY-N > 0
+        DISPLAY "necronomicon: a header with CR or LF in it is not added" UPON SYSERR
+        GOBACK
+    END-IF
     MOVE NEC-HEADERS-LEN TO H-AT
     ADD NAME-LEN TO H-AT
     ADD VALUE-LEN TO H-AT
@@ -420,3 +497,80 @@ PROCEDURE DIVISION USING NEC-CTX F-NAME F-AT F-LEN.
     END-PERFORM
     GOBACK.
 END PROGRAM nec-find-header.
+
+*> nec-use-after handler: a program called with NEC-CTX after every route's
+*> handler, in the order added; it may change the response before it is written.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-use-after.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 HANDLER-COPY            PIC X(64).
+LINKAGE SECTION.
+01 U-HANDLER               PIC X ANY LENGTH.
+PROCEDURE DIVISION USING U-HANDLER.
+    MOVE SPACES TO HANDLER-COPY
+    MOVE U-HANDLER TO HANDLER-COPY
+    CALL "nec-core-use-after" USING HANDLER-COPY
+    GOBACK.
+END PROGRAM nec-use-after.
+
+*> nec-json-body ctx doc: the request's body, parsed into a JSON document; the
+*> document's NJ-ERROR says whether it was JSON.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-json-body.
+DATA DIVISION.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+01 J-DOC.
+   COPY "nec-json.cpy".
+PROCEDURE DIVISION USING NEC-CTX J-DOC.
+    SET ADDRESS OF NEC-BODY-BYTES TO NEC-BODY-PTR
+    CALL "nec-json-parse" USING J-DOC NEC-BODY-BYTES NEC-BODY-LEN
+    GOBACK.
+END PROGRAM nec-json-body.
+
+*> nec-write-file ctx path: a file's bytes, all of them, to the body; 404 when it
+*> cannot be read.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-write-file.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 CALL-RESULT             USAGE POINTER.
+01 CALL-RESULT-PARTS REDEFINES CALL-RESULT.
+   05 RESULT               BINARY-LONG.
+   05 FILLER               BINARY-LONG.
+01 PATH-Z                  PIC X(4097).
+01 FILE-FD                 BINARY-LONG.
+01 CHUNK                   PIC X(65536).
+01 CHUNK-LEN               BINARY-LONG.
+01 STATUS-404              BINARY-SHORT UNSIGNED VALUE 404.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+01 F-PATH                  PIC X ANY LENGTH.
+PROCEDURE DIVISION USING NEC-CTX F-PATH.
+    MOVE LOW-VALUES TO PATH-Z
+    MOVE FUNCTION LENGTH(FUNCTION TRIM(F-PATH TRAILING)) TO CHUNK-LEN
+    IF CHUNK-LEN > 4096
+        MOVE STATUS-404 TO NEC-STATUS
+        GOBACK
+    END-IF
+    MOVE F-PATH(1:CHUNK-LEN) TO PATH-Z(1:CHUNK-LEN)
+    CALL "open" USING BY REFERENCE PATH-Z BY VALUE 524288 RETURNING CALL-RESULT
+    MOVE RESULT TO FILE-FD
+    IF FILE-FD < 0
+        MOVE STATUS-404 TO NEC-STATUS
+        GOBACK
+    END-IF
+    PERFORM FOREVER
+        CALL "read" USING BY VALUE FILE-FD BY REFERENCE CHUNK BY VALUE 65536
+            RETURNING CALL-RESULT
+        IF RESULT <= 0
+            EXIT PERFORM
+        END-IF
+        MOVE RESULT TO CHUNK-LEN
+        CALL "nec-write" USING NEC-CTX CHUNK CHUNK-LEN
+    END-PERFORM
+    CALL "close" USING BY VALUE FILE-FD RETURNING CALL-RESULT
+    GOBACK.
+END PROGRAM nec-write-file.
