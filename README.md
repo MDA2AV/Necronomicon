@@ -178,7 +178,12 @@ value per member.
 
 A text is looked at byte by byte for what JSON escapes, unless its plain mark says
 there is nothing to - as `nec-json` marks the strings it parses (`NJ-STR-PLAIN`):
-the record can carry that mark along with the string. Up to 63 members a shape.
+the record can carry that mark along with the string.
+
+Numbers are native binary fields (`BINARY-LONG`, `BINARY-DOUBLE`). Keys are up to
+64 bytes; a shape has up to 63 steps (a member whose key and punctuation pass 32
+bytes takes two). An array's count is trusted: keep it within the table. Arrays of
+records nest up to 32 deep; deeper ones are written empty.
 
 ## Tests
 

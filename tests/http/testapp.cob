@@ -232,6 +232,8 @@ WORKING-STORAGE SECTION.
    05 S-TAIL               PIC X(40).
    05 S-TAIL-LEN           BINARY-LONG.
 01 I                       BINARY-LONG.
+01 CTRL-KEY                PIC X(3) VALUE "k" & X"01" & "x".
+01 LONG-KEY                PIC X(40) VALUE "a-key-of-forty-bytes-0123456789-abcdefgh".
 LINKAGE SECTION.
 COPY "necronomicon.cpy".
 PROCEDURE DIVISION USING NEC-CTX.
@@ -263,6 +265,8 @@ PROCEDURE DIVISION USING NEC-CTX.
         CALL "nec-shape-texts" USING S-SHAPE "none" S-NONE(1) S-NONE-TEXT(1) S-NONE-LEN(1)
             S-NONE-COUNT
         CALL "nec-shape-int" USING S-SHAPE "after" S-AFTER
+        CALL "nec-shape-int" USING S-SHAPE CTRL-KEY S-INT(2)
+        CALL "nec-shape-int" USING S-SHAPE LONG-KEY S-INT(3)
         CALL "nec-shape-object" USING S-SHAPE "o"
         CALL "nec-shape-text" USING S-SHAPE "long" S-LONGTEXT S-LONGTEXT-LEN
         CALL "nec-shape-end" USING S-SHAPE

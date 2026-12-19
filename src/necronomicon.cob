@@ -56,6 +56,8 @@ WORKING-STORAGE SECTION.
 78 SIG-BLOCK           VALUE 0.
 78 SIG-SETMASK         VALUE 2.
 78 PR-SET-PDEATHSIG    VALUE 1.
+78 PR-SET-TIMERSLACK   VALUE 29.           *> a timed wait wakes when it is due, not up
+                                           *> to 50 us later, as Linux lets it by default
 *> OpenSSL
 78 SSL-CTRL-MODE       VALUE 33.
 78 SSL-CTRL-READ-AHEAD VALUE 41.
@@ -213,6 +215,7 @@ WORKING-STORAGE SECTION.
       10 EV-PAD        BINARY-LONG.
 01 EVENT-COUNT         BINARY-LONG.
 01 EVENT-I             BINARY-LONG.
+01 SINCE-TIMERS        BINARY-LONG VALUE 0.   *> events served since timers last ran
 01 SOCK                  BINARY-LONG.         *> the connection at hand
 01 CX                  BINARY-LONG.         *> its row in CONNS: SOCK + 1
 01 NEW-FD              BINARY-LONG.
@@ -844,6 +847,8 @@ WORKER-MAIN.
         RETURNING CALL-RESULT
     CALL "prctl" USING BY VALUE PR-SET-PDEATHSIG BY VALUE SIG-KILL BY VALUE 0 BY VALUE 0
         BY VALUE 0 RETURNING CALL-RESULT
+    CALL "prctl" USING BY VALUE PR-SET-TIMERSLACK BY VALUE 1 BY VALUE 0 BY VALUE 0
+        BY VALUE 0 RETURNING CALL-RESULT
     CALL "getppid" RETURNING CALL-RESULT
     IF RESULT NOT = PARENT-PID
         STOP RUN
@@ -1060,8 +1065,18 @@ EVENT-LOOP.
                 WHEN "S"
                     PERFORM ACCEPT-CONNECTION
             END-EVALUATE
+            *> timers that come due while a batch is served go out between its
+            *> events, every 8, rather than after the whole batch
+            ADD 1 TO SINCE-TIMERS
+            IF SINCE-TIMERS >= 8
+                MOVE ZERO TO SINCE-TIMERS
+                IF TM-ROOT NOT = 0
+                    PERFORM RUN-TIMERS
+                END-IF
+            END-IF
         END-PERFORM
         IF TM-ROOT NOT = 0
+            MOVE ZERO TO SINCE-TIMERS
             PERFORM RUN-TIMERS
         END-IF
     END-PERFORM.
@@ -1137,7 +1152,7 @@ ACCEPT-CONNECTION.
 TLS-HANDSHAKE.
     *> OpenSSL's error queue is per thread: anything left in it from another
     *> connection would make SSL_get_error report a failure here
-    CALL "ERR_clear_error" RETURNING CALL-RESULT
+    PERFORM CLEAR-SSL-ERRORS
     CALL "SSL_do_handshake" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
     IF RESULT = 1
         MOVE "R" TO CN-STATE(CX)
@@ -1356,7 +1371,7 @@ IO-RECV.
         END-IF
         EXIT PARAGRAPH
     END-IF
-    CALL "ERR_clear_error" RETURNING CALL-RESULT
+    PERFORM CLEAR-SSL-ERRORS
     CALL "SSL_read" USING BY VALUE CN-SSL(CX) BY REFERENCE BUF(BLEN + 1:) BY VALUE IO-LEN
         RETURNING CALL-RESULT
     MOVE RESULT TO IO-N
@@ -2747,7 +2762,7 @@ IO-SEND.
         END-IF
         EXIT PARAGRAPH
     END-IF
-    CALL "ERR_clear_error" RETURNING CALL-RESULT
+    PERFORM CLEAR-SSL-ERRORS
     CALL "SSL_write" USING BY VALUE CN-SSL(CX) BY VALUE SRC-PTR BY VALUE IO-LEN
         RETURNING CALL-RESULT
     MOVE RESULT TO IO-N
@@ -3039,6 +3054,14 @@ RESUME-HANDLER.
         WHEN OTHER
             PERFORM SERVE-WAITING
     END-EVALUATE.
+
+CLEAR-SSL-ERRORS.
+    *> the error queue empty before an SSL call whose result SSL_get_error reads:
+    *> it is nearly always empty already, and looking costs a quarter of clearing
+    CALL "ERR_peek_error" RETURNING CALL-RESULT
+    IF CALL-RESULT NOT = NULL
+        CALL "ERR_clear_error" RETURNING CALL-RESULT
+    END-IF.
 
 READ-CLOCK.
     CALL "clock_gettime" USING BY VALUE CLOCK-MONOTONIC BY REFERENCE NOW-TS

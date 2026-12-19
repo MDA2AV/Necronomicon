@@ -301,6 +301,11 @@ PROCEDURE DIVISION USING B-SHAPE B-KEY B-SUB B-ELEMENT B-COUNT.
     MOVE FUNCTION LENGTH(B-ELEMENT) TO E-SIZE
     SET F-PTR TO ADDRESS OF B-ELEMENT
     SET C-PTR TO ADDRESS OF B-COUNT
+    IF SH-COUNT OF B-SUB < 1 OR SH-COUNT OF B-SUB > 64
+        DISPLAY "necronomicon: nec-shape-records with an element shape not begun"
+            UPON SYSERR
+        STOP RUN
+    END-IF
     SET SUB-PTR TO ADDRESS OF SH-STEP OF B-SUB (1)
     CALL "nec-shape-member" USING B-SHAPE KIND KEY-COPY KEY-LEN F-PTR NO-LEN C-PTR
         NO-SIZE E-SIZE SUB-PTR NO-MARK
@@ -362,6 +367,7 @@ WORKING-STORAGE SECTION.
 01 K                       BINARY-LONG.
 01 D                       BINARY-LONG.
 01 END-KIND                BINARY-LONG VALUE 7.
+01 LITERAL-KIND            BINARY-LONG VALUE 10.
 01 CH-X                    PIC X.
 01 CH-N REDEFINES CH-X     BINARY-CHAR UNSIGNED.
 01 HEX-DIGITS              PIC X(16) VALUE "0123456789abcdef".
@@ -384,11 +390,11 @@ LINKAGE SECTION.
 PROCEDURE DIVISION USING C-SHAPE C-KIND C-KEY C-KEY-LEN C-FIELD C-LEN C-COUNT C-SIZE
     C-STRIDE C-SUB C-MARK.
     *> a member: the end step's place takes it, and the end moves one on
-    IF SH-COUNT >= 64
-        DISPLAY "necronomicon: a shape has more than 63 members" UPON SYSERR
+    PERFORM CHECK-BEGUN
+    IF C-KEY-LEN > 64
+        DISPLAY "necronomicon: a shape member's key is longer than 64 bytes" UPON SYSERR
         STOP RUN
     END-IF
-    MOVE SH-COUNT TO SI
     MOVE ZERO TO FL
     PERFORM TAKE-PENDING
     PERFORM ADD-KEY
@@ -405,6 +411,23 @@ PROCEDURE DIVISION USING C-SHAPE C-KIND C-KEY C-KEY-LEN C-FIELD C-LEN C-COUNT C-
     IF FL > 96
         DISPLAY "necronomicon: a shape member's key is too long" UPON SYSERR
         STOP RUN
+    END-IF
+    *> a fragment past 32 bytes goes in a step of its own, written whole; the
+    *> member's own step then has none
+    IF SH-COUNT >= 64 OR (FL > 32 AND SH-COUNT >= 63)
+        DISPLAY "necronomicon: a shape has more than 63 steps" UPON SYSERR
+        STOP RUN
+    END-IF
+    MOVE SH-COUNT TO SI
+    IF FL > 32
+        MOVE LITERAL-KIND TO SH-KIND(SI)
+        MOVE FL TO SH-FRAG-LEN(SI)
+        MOVE FRAG(1:96) TO SH-FRAG(SI)
+        MOVE ZERO TO SH-OFF(SI) SH-LEN-OFF(SI) SH-STRIDE(SI) SH-SIZE(SI)
+            SH-ELEM-LEN-OFF(SI) SH-MARK-OFF(SI)
+        SET SH-SUB(SI) TO NULL
+        ADD 1 TO SH-COUNT SI
+        MOVE ZERO TO FL
     END-IF
     MOVE C-KIND TO SH-KIND(SI)
     MOVE FL TO SH-FRAG-LEN(SI)
@@ -479,6 +502,11 @@ ENTRY "nec-shape-begin" USING C-SHAPE C-RECORD.
     GOBACK.
 
 ENTRY "nec-shape-open" USING C-SHAPE C-KEY C-KEY-LEN.
+    PERFORM CHECK-BEGUN
+    IF C-KEY-LEN > 64
+        DISPLAY "necronomicon: a shape object's key is longer than 64 bytes" UPON SYSERR
+        STOP RUN
+    END-IF
     IF SH-DEPTH >= 16
         DISPLAY "necronomicon: a shape nests more than 16 objects" UPON SYSERR
         STOP RUN
@@ -500,6 +528,7 @@ ENTRY "nec-shape-open" USING C-SHAPE C-KEY C-KEY-LEN.
     GOBACK.
 
 ENTRY "nec-shape-close" USING C-SHAPE.
+    PERFORM CHECK-BEGUN
     IF SH-DEPTH > 1
         IF SH-PENDING-LEN >= 64
             DISPLAY "necronomicon: a shape closes too many objects at once" UPON SYSERR
@@ -513,6 +542,12 @@ ENTRY "nec-shape-close" USING C-SHAPE.
         PERFORM SET-END
     END-IF
     GOBACK.
+
+CHECK-BEGUN.
+    IF SH-COUNT < 1 OR SH-COUNT > 64
+        DISPLAY "necronomicon: a shape described before nec-shape began it" UPON SYSERR
+        STOP RUN
+    END-IF.
 
 TAKE-PENDING.
     IF SH-PENDING-LEN > 0
@@ -540,7 +575,7 @@ ADD-KEY.
             WHEN CH-N < 32
                 ADD 1 TO FL
                 MOVE "\u00" TO FRAG(FL:4)
-                ADD 4 TO FL
+                ADD 5 TO FL
                 DIVIDE CH-N BY 16 GIVING HI REMAINDER LO
                 MOVE HEX-DIGITS(HI + 1:1) TO FRAG(FL - 1:1)
                 MOVE HEX-DIGITS(LO + 1:1) TO FRAG(FL:1)
@@ -589,6 +624,8 @@ WORKING-STORAGE SECTION.
 01 SET-UP-DONE             PIC X VALUE "N".
 01 CALL-RESULT             USAGE POINTER.
 01 ONE                     BINARY-LONG VALUE 1.
+*> Moves into the sink are 16 bytes at most: GnuCOBOL moves into a LINKAGE item with
+*> memmove, which gcc writes inline up to 16 bytes and calls libc for past that.
 *> where the writer is - the step, the record it reads, a value in that record -
 *> as addresses and as numbers: a 32-bit offset added to a 64-bit number is plain
 *> C, where SET ... UP BY goes through libcob
@@ -619,14 +656,17 @@ WORKING-STORAGE SECTION.
       10 FR-FIRST-PTR      USAGE POINTER.
       10 FR-REC-PTR        USAGE POINTER.
       10 FR-STEP-PTR       USAGE POINTER.
-*> the sink: W bytes in it, and past ROOM-END less than MARGIN bytes free. No step
-*> writes MARGIN bytes but a long text, which makes its own room.
+*> the sink: W bytes in it, and past ROOM-END 512 KiB free or more. Room is made
+*> before each record and each element of an array: a record's own steps write
+*> less than that (63 steps, each a fragment and at most 6 KiB of escaped text), and
+*> a text past 1 KiB makes room for itself.
+78 STEP-BYTES              VALUE 136.
 01 W                       BINARY-LONG.
 01 ROOM-END                BINARY-LONG.
 01 NEED                    BINARY-DOUBLE.
 01 NEW-CAP                 BINARY-DOUBLE.
 01 MAX-CAP                 BINARY-DOUBLE VALUE 2147483647.
-01 FIRST-CAP               BINARY-DOUBLE VALUE 262144.
+01 FIRST-CAP               BINARY-DOUBLE VALUE 1048576.
 01 T-LEN                   BINARY-LONG.
 01 T-I                     BINARY-LONG.
 01 E-I                     BINARY-LONG.
@@ -707,6 +747,7 @@ LINKAGE SECTION.
    05 ST-FRAG              PIC X(96).
 01 J-OUT                   PIC X(268435456).
 01 V-INT                   BINARY-LONG.
+01 V-UINT REDEFINES V-INT  BINARY-LONG UNSIGNED.
 01 V-LONG                  BINARY-DOUBLE.
 01 V-FLAG                  PIC X.
 01 V-MARK                  PIC X.
@@ -726,41 +767,35 @@ GENERATE-BEGIN.
 
 NEXT-STEP.
     *> a step: its fragment, then its value
-    IF W > ROOM-END
-        PERFORM MAKE-ROOM
-    END-IF
     SET ADDRESS OF ST TO STEP-PTR
-    IF ST-FRAG-LEN <= 32
-        MOVE ST-FRAG(1:32) TO J-OUT(W + 1:32)
-    ELSE
-        MOVE ST-FRAG TO J-OUT(W + 1:96)
-    END-IF
+    MOVE ST-FRAG(1:16) TO J-OUT(W + 1:16)
+    MOVE ST-FRAG(17:16) TO J-OUT(W + 17:16)
     ADD ST-FRAG-LEN TO W
     MOVE REC-N TO VAL-N
     ADD ST-OFF TO VAL-N
     GO TO STEP-INT STEP-LONG STEP-TEXT STEP-BOOL STEP-TEXTS STEP-RECORDS STEP-END
-        STEP-PLAIN-TEXT STEP-PLAIN-TEXTS
+        STEP-PLAIN-TEXT STEP-PLAIN-TEXTS STEP-LITERAL
         DEPENDING ON ST-KIND.
     GO TO STEP-END.
 
 STEP-INT.
     *> 0 to 9999, the usual, straight from the table
     SET ADDRESS OF V-INT TO VAL-PTR
-    IF V-INT >= 0 AND V-INT < 10000
+    IF V-UINT < 10000
         MOVE QL-DIGITS(V-INT + 1) TO J-OUT(W + 1:4)
         ADD QL-LEN(V-INT + 1) TO W
     ELSE
         MOVE V-INT TO N32
         PERFORM WRITE-INT32
     END-IF
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-LONG.
     SET ADDRESS OF V-LONG TO VAL-PTR
     MOVE V-LONG TO N64
     PERFORM WRITE-INT64
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-TEXT.
@@ -770,24 +805,31 @@ STEP-TEXT.
     SET ADDRESS OF V-INT TO LEN-PTR
     MOVE V-INT TO T-LEN
     PERFORM WRITE-TEXT
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-PLAIN-TEXT.
+    *> marked plain and 32 bytes or fewer, from a field of 32 or more: one move
     SET ADDRESS OF V-TEXT TO VAL-PTR
     MOVE REC-N TO LEN-N
     ADD ST-LEN-OFF TO LEN-N
     SET ADDRESS OF V-INT TO LEN-PTR
-    MOVE V-INT TO T-LEN
     MOVE REC-N TO MARK-N
     ADD ST-MARK-OFF TO MARK-N
     SET ADDRESS OF V-MARK TO MARK-PTR
-    IF V-MARK = CH-PLAIN
-        PERFORM COPY-TEXT
+    IF V-MARK = CH-PLAIN AND V-UINT <= 32 AND ST-SIZE >= 32
+        MOVE V-TEXT(1:16) TO J-OUT(W + 1:16)
+        MOVE V-TEXT(17:16) TO J-OUT(W + 17:16)
+        ADD V-INT TO W
     ELSE
-        PERFORM WRITE-TEXT
+        MOVE V-INT TO T-LEN
+        IF V-MARK = CH-PLAIN
+            PERFORM COPY-TEXT
+        ELSE
+            PERFORM WRITE-TEXT
+        END-IF
     END-IF
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-BOOL.
@@ -799,7 +841,7 @@ STEP-BOOL.
         MOVE LIT-FALSE TO J-OUT(W + 1:5)
         ADD 5 TO W
     END-IF
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-TEXTS.
@@ -831,7 +873,7 @@ STEP-TEXTS.
         MOVE CH-QUOTE TO J-OUT(W + 1:1)
         ADD 1 TO W
     END-IF
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-PLAIN-TEXTS.
@@ -854,14 +896,20 @@ STEP-PLAIN-TEXTS.
         MOVE VAL-N TO LEN-N
         ADD ST-ELEM-LEN-OFF TO LEN-N
         SET ADDRESS OF V-INT TO LEN-PTR
-        MOVE V-INT TO T-LEN
         MOVE VAL-N TO MARK-N
         ADD ST-MARK-OFF TO MARK-N
         SET ADDRESS OF V-MARK TO MARK-PTR
-        IF V-MARK = CH-PLAIN
-            PERFORM COPY-TEXT
+        IF V-MARK = CH-PLAIN AND V-UINT <= 32 AND ST-SIZE >= 32
+            MOVE V-TEXT(1:16) TO J-OUT(W + 1:16)
+            MOVE V-TEXT(17:16) TO J-OUT(W + 17:16)
+            ADD V-INT TO W
         ELSE
-            PERFORM WRITE-TEXT
+            MOVE V-INT TO T-LEN
+            IF V-MARK = CH-PLAIN
+                PERFORM COPY-TEXT
+            ELSE
+                PERFORM WRITE-TEXT
+            END-IF
         END-IF
         ADD ST-STRIDE TO VAL-N
     END-PERFORM
@@ -869,7 +917,15 @@ STEP-PLAIN-TEXTS.
         MOVE CH-QUOTE TO J-OUT(W + 1:1)
         ADD 1 TO W
     END-IF
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
+    GO TO NEXT-STEP.
+
+STEP-LITERAL.
+    *> a fragment past 32 bytes, whole; the member's step after this has none
+    SUBTRACT ST-FRAG-LEN FROM W
+    MOVE ST-FRAG TO J-OUT(W + 1:96)
+    ADD ST-FRAG-LEN TO W
+    ADD STEP-BYTES TO STEP-N
     GO TO NEXT-STEP.
 
 STEP-RECORDS.
@@ -879,8 +935,11 @@ STEP-RECORDS.
     ADD ST-LEN-OFF TO LEN-N
     SET ADDRESS OF V-INT TO LEN-PTR
     IF V-INT <= 0 OR DEPTH >= 32
-        ADD 136 TO STEP-N
+        ADD STEP-BYTES TO STEP-N
         GO TO NEXT-STEP
+    END-IF
+    IF W > ROOM-END
+        PERFORM MAKE-ROOM
     END-IF
     IF DEPTH > 0
         MOVE A-INDEX TO FR-INDEX(DEPTH)
@@ -908,6 +967,9 @@ STEP-END.
         GO TO GENERATE-END
     END-IF
     IF A-INDEX < A-COUNT
+        IF W > ROOM-END
+            PERFORM MAKE-ROOM
+        END-IF
         MOVE CH-COMMA TO J-OUT(W + 1:1)
         ADD 1 TO W
         ADD 1 TO A-INDEX
@@ -917,7 +979,7 @@ STEP-END.
     END-IF
     SET REC-PTR TO A-REC-PTR
     SET STEP-PTR TO A-STEP-PTR
-    ADD 136 TO STEP-N
+    ADD STEP-BYTES TO STEP-N
     SUBTRACT 1 FROM DEPTH
     IF DEPTH > 0
         MOVE FR-INDEX(DEPTH) TO A-INDEX
@@ -942,7 +1004,7 @@ WRITE-TEXT.
     IF T-LEN <= 0
         EXIT PARAGRAPH
     END-IF
-    IF T-LEN > 8192
+    IF T-LEN > 1024
         PERFORM ROOM-FOR-TEXT
     END-IF
     PERFORM VARYING T-I FROM ONE BY 1 UNTIL T-I > T-LEN
@@ -961,14 +1023,15 @@ COPY-TEXT.
     IF T-LEN <= 0
         EXIT PARAGRAPH
     END-IF
-    IF T-LEN > 8192
-        PERFORM ROOM-FOR-TEXT
+    IF T-LEN > 1024
+        PERFORM ROOM-FOR-PLAIN
     END-IF
     PERFORM COPY-PLAIN.
 
 COPY-PLAIN.
     IF T-LEN <= 32 AND ST-SIZE >= 32
-        MOVE V-TEXT(1:32) TO J-OUT(W + 1:32)
+        MOVE V-TEXT(1:16) TO J-OUT(W + 1:16)
+        MOVE V-TEXT(17:16) TO J-OUT(W + 17:16)
     ELSE
         CALL "memcpy" USING BY REFERENCE J-OUT(W + 1:) BY REFERENCE V-TEXT
             BY VALUE T-LEN RETURNING CALL-RESULT
@@ -1016,7 +1079,17 @@ ROOM-FOR-TEXT.
     ADD T-LEN TO NEED
     ADD T-LEN TO NEED
     ADD T-LEN TO NEED
-    ADD 65536 TO NEED
+    ADD 524288 TO NEED
+    IF NEED > NS-CAP OF G-SINK
+        PERFORM GROW-SINK
+        PERFORM SET-ROOM-END
+    END-IF.
+
+ROOM-FOR-PLAIN.
+    *> a long text with nothing to escape: room for its bytes
+    MOVE W TO NEED
+    ADD T-LEN TO NEED
+    ADD 524288 TO NEED
     IF NEED > NS-CAP OF G-SINK
         PERFORM GROW-SINK
         PERFORM SET-ROOM-END
@@ -1076,9 +1149,9 @@ WRITE-INT64.
     END-PERFORM.
 
 MAKE-ROOM.
-    *> room for the next steps: MARGIN bytes or more past ROOM-END
+    *> room for a record: 512 KiB past ROOM-END, 1 MiB past W
     MOVE W TO NEED
-    ADD 131072 TO NEED
+    ADD 1048576 TO NEED
     IF NEED > NS-CAP OF G-SINK
         PERFORM GROW-SINK
     END-IF
@@ -1086,7 +1159,7 @@ MAKE-ROOM.
 
 SET-ROOM-END.
     MOVE NS-CAP OF G-SINK TO ROOM-END
-    SUBTRACT 65536 FROM ROOM-END
+    SUBTRACT 524288 FROM ROOM-END
     SET ADDRESS OF J-OUT TO NS-PTR OF G-SINK.
 
 GROW-SINK.
@@ -1099,8 +1172,11 @@ GROW-SINK.
         ADD NEW-CAP TO NEW-CAP
     END-PERFORM
     IF NEW-CAP > MAX-CAP
-        DISPLAY "necronomicon: a JSON body past 2 GiB" UPON SYSERR
-        STOP RUN
+        IF NEED > MAX-CAP
+            DISPLAY "necronomicon: a JSON body past 2 GiB" UPON SYSERR
+            STOP RUN
+        END-IF
+        MOVE MAX-CAP TO NEW-CAP
     END-IF
     CALL "realloc" USING BY VALUE NS-PTR OF G-SINK BY VALUE NEW-CAP RETURNING CALL-RESULT
     IF CALL-RESULT = NULL
@@ -1111,7 +1187,7 @@ GROW-SINK.
     MOVE NEW-CAP TO NS-CAP OF G-SINK.
 
 SET-UP.
-    IF LENGTH OF ST NOT = LENGTH OF SH-STEP(1)
+    IF LENGTH OF ST NOT = LENGTH OF SH-STEP(1) OR LENGTH OF ST NOT = STEP-BYTES
         DISPLAY "necronomicon: nec-json-generate's step is not the shape's" UPON SYSERR
         STOP RUN
     END-IF
