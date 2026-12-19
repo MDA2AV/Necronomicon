@@ -521,7 +521,8 @@ def tls_read(s, obj, inc, n):
 def run_tls():
     print("[tls]")
     for name, fn in [("tls after a failed handshake", tls_split_record), ("tls read ahead", tls_read_ahead),
-                     ("tls large", tls_large), ("tls kernel sends", tls_kernel_tx)]:
+                     ("tls large", tls_large), ("tls kernel sends", tls_kernel_tx),
+                     ("tls kernel close", tls_close_after_large)]:
         try:
             fn()
         except Exception as e:  # noqa: BLE001
@@ -564,6 +565,38 @@ def tls_large():
     s.close()
     check("a large TLS response, then the request behind it", len(got) == 2 and len(got[0]) == 3000000 and got[1] == b"6",
           [len(x) for x in got])
+
+
+def tls_close_after_large():
+    # a large response with Connection: close to a client that reads slowly: the
+    # server must not shut the socket while the kernel still holds the end of it
+    import ssl
+    if not os.path.exists("/proc/net/tls_stat"):
+        print("  SKIP kTLS close: no tls module here (/proc/net/tls_stat)")
+        return
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+    raw.settimeout(10)
+    raw.connect(("127.0.0.1", TLS_PORT))
+    s = tls_client().wrap_socket(raw, server_hostname="localhost")
+    s.sendall(b"GET /big/3000000 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    time.sleep(0.3)
+    data = b""
+    clean = False
+    try:
+        while True:
+            c = s.recv(65536)
+            if not c:
+                clean = True                    # close_notify: recv returned b""
+                break
+            data += c
+    except (ssl.SSLError, OSError):
+        pass
+    s.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    check("kTLS: a large response before the server's close arrives whole, then close_notify",
+          len(body) == 3000000 and clean, (len(body), clean))
 
 
 if __name__ == "__main__":

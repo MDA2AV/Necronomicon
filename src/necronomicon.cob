@@ -216,6 +216,7 @@ WORKING-STORAGE SECTION.
 01 EVENT-COUNT         BINARY-LONG.
 01 EVENT-I             BINARY-LONG.
 01 SINCE-TIMERS        BINARY-LONG VALUE 0.   *> events served since timers last ran
+01 EMPTY-BYTE          PIC X VALUE SPACE.     *> an empty SSL_write's buffer
 01 SOCK                  BINARY-LONG.         *> the connection at hand
 01 CX                  BINARY-LONG.         *> its row in CONNS: SOCK + 1
 01 NEW-FD              BINARY-LONG.
@@ -1058,6 +1059,8 @@ EVENT-LOOP.
                             PERFORM SEND-PENDING
                         WHEN CN-STATE(CX) = "H"
                             PERFORM TLS-HANDSHAKE
+                        WHEN CN-STATE(CX) = "F"
+                            PERFORM CLOSE-GENTLY        *> writable: the close goes on
                         WHEN OTHER
                             PERFORM READ-REQUESTS
                     END-EVALUATE
@@ -1376,6 +1379,9 @@ IO-RECV.
         RETURNING CALL-RESULT
     MOVE RESULT TO IO-N
     IF IO-N > 0
+        IF CN-KIND(CX) = "K"
+            PERFORM ANSWER-KEY-UPDATE
+        END-IF
         EXIT PARAGRAPH
     END-IF
     CALL "SSL_get_error" USING BY VALUE CN-SSL(CX) BY VALUE IO-N RETURNING CALL-RESULT
@@ -2919,8 +2925,22 @@ CLOSE-GENTLY.
     *> response before the peer reads it: the write side is shut first, and what
     *> is already there is read and dropped.
     IF CN-SSL(CX) NOT = NULL
-        CALL "ERR_clear_error" RETURNING CALL-RESULT
+        PERFORM CLEAR-SSL-ERRORS
         CALL "SSL_shutdown" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        IF RESULT < 0
+            CALL "SSL_get_error" USING BY VALUE CN-SSL(CX) BY VALUE RESULT
+                RETURNING CALL-RESULT
+            IF RESULT = SSL-WANT-WRITE
+                *> close_notify cannot go out yet. Over kTLS that also means the
+                *> kernel still holds the end of the last response, which shutting
+                *> the socket now would cut off: the close waits until it is writable
+                MOVE "F" TO CN-STATE(CX)
+                MOVE SOCK TO OUT-EVENT-FD
+                CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
+                    BY REFERENCE OUT-EVENT RETURNING CALL-RESULT
+                EXIT PARAGRAPH
+            END-IF
+        END-IF
         CALL "SSL_free" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
         SET CN-SSL(CX) TO NULL
         CALL "ERR_clear_error" RETURNING CALL-RESULT
@@ -3055,6 +3075,19 @@ RESUME-HANDLER.
             PERFORM SERVE-WAITING
     END-EVALUATE.
 
+ANSWER-KEY-UPDATE.
+    *> a peer's KeyUpdate that asks for ours: OpenSSL sends it from an SSL_write,
+    *> and a "K" connection's responses go to the socket without one, so an empty
+    *> SSL_write sends it now, before the next response (RFC 8446 4.6.3); the kernel
+    *> takes the new key from OpenSSL. A socket too full for it this instant leaves
+    *> it for the next request.
+    CALL "SSL_get_key_update_type" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+    IF RESULT NOT = MINUS-ONE
+        PERFORM CLEAR-SSL-ERRORS
+        CALL "SSL_write" USING BY VALUE CN-SSL(CX) BY REFERENCE EMPTY-BYTE BY VALUE 0
+            RETURNING CALL-RESULT
+    END-IF.
+
 CLEAR-SSL-ERRORS.
     *> the error queue empty before an SSL call whose result SSL_get_error reads:
     *> it is nearly always empty already, and looking costs a quarter of clearing
@@ -3178,6 +3211,7 @@ DATA DIVISION.
 WORKING-STORAGE SECTION.
 78 BIO-GET-KTLS-SEND   VALUE 73.            *> BIO_CTRL_GET_KTLS_SEND
 78 TLS1-3-VERSION      VALUE 772.
+78 TLS-ST-SW-FINISHED  VALUE 40.            *> OSSL_HANDSHAKE_STATE, OpenSSL 3.5
 01 CALL-RESULT         USAGE POINTER.
 01 CALL-RESULT-PARTS REDEFINES CALL-RESULT.
    05 RESULT           BINARY-LONG.
@@ -3186,6 +3220,9 @@ WORKING-STORAGE SECTION.
 01 TLS-WBIO            USAGE POINTER.
 01 KTLS-OPTION         BINARY-DOUBLE VALUE 8.    *> SSL_OP_ENABLE_KTLS
 LINKAGE SECTION.
+*> OpenSSL calls this with (ssl, where, ret); only the first is taken, as a COBOL
+*> parameter, so only its address is used. GnuCOBOL maps it when the CALL that
+*> led into OpenSSL had an argument, as every SSL_ call here does.
 01 THE-SSL             PIC X.               *> only its address is used
 PROCEDURE DIVISION USING THE-SSL.
     SET TLS-SSL TO ADDRESS OF THE-SSL
@@ -3194,6 +3231,14 @@ PROCEDURE DIVISION USING THE-SSL.
     CALL "BIO_ctrl" USING BY VALUE TLS-WBIO BY VALUE BIO-GET-KTLS-SEND BY VALUE 0
         BY VALUE 0 RETURNING CALL-RESULT
     IF RESULT > 0
+        CALL "SSL_clear_options" USING BY VALUE TLS-SSL BY VALUE KTLS-OPTION
+            RETURNING CALL-RESULT
+        GOBACK
+    END-IF
+    *> TLS 1.3's server Finished is out: its sending keys are in place, kernel or
+    *> not, and the receiving ones come next - they stay in OpenSSL either way
+    CALL "SSL_get_state" USING BY VALUE TLS-SSL RETURNING CALL-RESULT
+    IF RESULT = TLS-ST-SW-FINISHED
         CALL "SSL_clear_options" USING BY VALUE TLS-SSL BY VALUE KTLS-OPTION
             RETURNING CALL-RESULT
         GOBACK
