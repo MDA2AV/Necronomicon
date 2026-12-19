@@ -15,7 +15,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends gnucobol3 make gcc libssl-dev \
             libdeflate-dev python3 git ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build
         run: |
           make
