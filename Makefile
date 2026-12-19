@@ -3,7 +3,7 @@
 #
 #   cobc -x -free -O2 -fstatic-call -I copy app.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
 COBC     ?= cobc
-COBFLAGS ?= -free -O2 -fstatic-call -I copy -A -Wno-builtin-declaration-mismatch
+COBFLAGS ?= -free -O2 -fstatic-call -I copy -Wno-repository-checks -A -Wno-builtin-declaration-mismatch
 SRC      := $(wildcard src/*.cob)
 OBJ      := $(patsubst src/%.cob,build/%.o,$(SRC))
 COPYBOOKS := $(wildcard copy/*.cpy)
