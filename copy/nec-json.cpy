@@ -9,7 +9,11 @@
 *> their keys and strings live in memory of the document's own, mapped by
 *> nec-json-nodes.cpy, that grows as needed; nec-json-free gives it back.
    05 NJ-ROOT              BINARY-LONG.     *> the root node; 0 when there is none
-   05 NJ-ERROR             BINARY-LONG.     *> 0, or why the last parse failed
+   05 NJ-ERROR             BINARY-LONG.     *> 0, or why the last parse failed:
+                                            *> 1 the text ended early, 2 a byte out of
+                                            *> place, 3 a bad number, 4 a bad string,
+                                            *> 5 nested too deep, 6 more after the value,
+                                            *> 7 out of memory
    05 NJ-ERROR-AT          BINARY-LONG.     *> where: the byte of the text, from 1
    05 NJ-NODES-PTR         USAGE POINTER.
    05 NJ-NODE-COUNT        BINARY-LONG.
