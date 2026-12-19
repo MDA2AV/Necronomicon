@@ -62,30 +62,34 @@ END PROGRAM sum.
   then the handler's own headers; no `Server` header unless the handler adds one. Responses to a connection's
   pipelined requests go out in one `send`.
 - **gzip.** `nec-gzip` compresses text, JSON and HTML responses of 256 bytes or more
-  with libdeflate, for requests whose `Accept-Encoding` allows gzip, and adds
-  `Vary: Accept-Encoding`.
+  with ISA-L's igzip, one stateless deflate a response, for requests whose
+  `Accept-Encoding` allows gzip, and adds `Vary: Accept-Encoding`. A body that
+  gzip would not make smaller goes as it is.
 - **TLS.** `nec-listen-tls` opens a second port where OpenSSL does the handshake and
   the records: TLS 1.2 and 1.3, the 1.2 suites limited to ECDHE with an AEAD cipher.
+  Over TLS 1.3, when the kernel's `tls` module is there, the kernel encrypts what is
+  sent (kTLS) and responses go to the socket as they are; OpenSSL keeps decrypting
+  what is read, which costs less than the kernel's receive side.
 - **JSON.** A document model: a strict RFC 8259 parser into a table of nodes, a writer
   back to text, and calls to build and change documents. Keys and strings are copies
   the document owns, unescaped; numbers are integers, or reals held as exact decimals.
 
 ## Building
 
-GnuCOBOL 3.2, OpenSSL and libdeflate. `make` builds `build/libnecronomicon.a`; an
+GnuCOBOL 3.2, OpenSSL and ISA-L. `make` builds `build/libnecronomicon.a`; an
 application links it:
 
 ```sh
 make
 cobc -x -free -O2 -fstatic-call -I copy -A -fno-tree-slp-vectorize -o hello \
-     examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
+     examples/hello/hello.cob build/libnecronomicon.a -lisal -lssl -lcrypto
 ./hello
 ```
 
 `-fstatic-call` makes each `CALL` a plain C call. `-A -fno-tree-slp-vectorize` keeps
 gcc from vectorizing the stores cobc makes before every `CALL` and sinking them into
 the jump every `PERFORM` returns through: with it, a request costs 15-20% fewer
-instructions. On Debian 13: `gnucobol3`, `libssl-dev`, `libdeflate-dev`.
+instructions. On Debian 13: `gnucobol3`, `libssl-dev`, `libisal-dev`.
 
 ## API
 
@@ -98,7 +102,7 @@ Starting, before `nec-run`:
 | `nec-use-after` handler | a program called with `NEC-CTX` after the handler, before the response is written |
 | `nec-listen` port | the plain port: 8080 unless set, 0 for none |
 | `nec-listen-tls` port cert key | a TLS port, with PEM files |
-| `nec-gzip` level | libdeflate's level, 1 to 12; 0 is off |
+| `nec-gzip` level | ISA-L's level, 1 to 3: 2 is the one to use (as fast as 1 on JSON, smaller); 0 is off |
 | `nec-max-body` bytes | the largest body taken, 16 MiB unless set |
 | `nec-workers` count | worker processes, one per CPU unless set |
 | `nec-run` | serve; it does not return |

@@ -66,6 +66,7 @@ WORKING-STORAGE SECTION.
 78 SSL-WANT-READ       VALUE 2.
 78 SSL-WANT-WRITE      VALUE 3.
 78 SSL-ZERO-RETURN     VALUE 6.
+78 BIO-GET-KTLS-SEND   VALUE 73.            *> BIO_CTRL_GET_KTLS_SEND
 
 *> ── Sizes ───────────────────────────────────────────────────────────────────
 78 MAX-EVENTS          VALUE 512.           *> events taken in one wait
@@ -423,14 +424,20 @@ WORKING-STORAGE SECTION.
 01 SSL-METHOD          USAGE POINTER.
 01 SSL                 USAGE POINTER.
 01 TLS-CIPHERS         PIC X(32) VALUE Z"ECDHE+AESGCM:ECDHE+CHACHA20".
+01 KTLS-OPTION         BINARY-DOUBLE VALUE 8.    *> SSL_OP_ENABLE_KTLS
+01 TLS-INFO-CB         USAGE PROGRAM-POINTER.    *> nec-tls-info
+01 WBIO                USAGE POINTER.
 
-*> ── gzip ────────────────────────────────────────────────────────────────────
-01 GZ-COMPRESSOR       USAGE POINTER.
-01 ZBUF-PTR            USAGE POINTER.
-01 ZBUF-CAP            BINARY-DOUBLE.
-01 Z-BOUND             BINARY-DOUBLE.
-01 Z-LEN               BINARY-LONG.
+*> ── gzip: ISA-L's igzip, one stateless deflate a response ───────────────────
+01 ZS-PTR              USAGE POINTER.       *> its stream, ZS below
+01 ZS-BYTES            BINARY-LONG VALUE 131072.  *> struct isal_zstream: 82,384 in 2.31
+01 ZLEVEL-PTR          USAGE POINTER.       *> the level's buffer, and its size
+01 ZLEVEL-SIZE         BINARY-LONG.
+01 ZBUF-PTR            USAGE POINTER.       *> the output
+01 ZBUF-CAP            BINARY-LONG.
 01 Z-USED              PIC X.
+01 GZIP-WRAPPER        BINARY-SHORT VALUE 1.      *> IGZIP_GZIP
+01 STREAM-ENDS         BINARY-SHORT VALUE 1.      *> end_of_stream: all the input is there
 
 *> the record handlers are given
 COPY "necronomicon.cpy".
@@ -452,7 +459,9 @@ LINKAGE SECTION.
 01 CONNS.
    05 CN OCCURS 16777216.
       10 CN-KIND       PIC X.               *> low-value: free, L: listener, S: TLS
-                                            *> listener, C: connection, T: TLS one
+                                            *> listener, C: connection, T: TLS one,
+                                            *> K: TLS one whose sends the kernel
+                                            *> encrypts (kTLS): written as they are
       10 CN-STATE      PIC X.               *> R: reading, P: its handler answers
                                             *> later, H: TLS handshake
       10 CN-CLOSING    PIC X.               *> Y: close once the output is out
@@ -487,6 +496,23 @@ LINKAGE SECTION.
       10 FILLER        PIC X(4).
 01 PAIRS.
    05 PR               BINARY-LONG OCCURS 16777216.
+*> ISA-L's struct isal_zstream (igzip_lib.h, 2.31; offsets checked with offsetof):
+*> what a stateless deflate is given and gives back. Its internal state follows.
+01 ZS.
+   05 ZS-NEXT-IN       USAGE POINTER.       *> 0
+   05 ZS-AVAIL-IN      BINARY-LONG.         *> 8
+   05 ZS-TOTAL-IN      BINARY-LONG.         *> 12
+   05 ZS-NEXT-OUT      USAGE POINTER.       *> 16
+   05 ZS-AVAIL-OUT     BINARY-LONG.         *> 24
+   05 ZS-TOTAL-OUT     BINARY-LONG.         *> 28
+   05 ZS-HUFFTABLES    USAGE POINTER.       *> 32
+   05 ZS-LEVEL         BINARY-LONG.         *> 40
+   05 ZS-LEVEL-BUF-SIZE BINARY-LONG.        *> 44
+   05 ZS-LEVEL-BUF     USAGE POINTER.       *> 48
+   05 ZS-END-OF-STREAM BINARY-SHORT.        *> 56
+   05 ZS-FLUSH         BINARY-SHORT.        *> 58
+   05 ZS-GZIP-FLAG     BINARY-SHORT.        *> 60
+   05 ZS-HIST-BITS     BINARY-SHORT.        *> 62
 
 PROCEDURE DIVISION.
 NEC-ENTRIES.
@@ -529,10 +555,16 @@ ENTRY "nec-core-tls" USING ARG-NUM ARG-CERT ARG-KEY.
     MOVE ARG-KEY TO CFG-KEY
     GOBACK.
 
-*> nec-gzip level: compress text and JSON responses with gzip, at libdeflate's
-*> level 1 to 12, for clients that accept it; 0 turns it off.
+*> nec-gzip level: gzip text, JSON and HTML responses for clients that accept it,
+*> with ISA-L's igzip at its level 1 to 3 (more is 3); 0 turns it off.
 ENTRY "nec-gzip" USING ARG-NUM.
     MOVE ARG-NUM TO CFG-GZIP-LEVEL
+    IF CFG-GZIP-LEVEL > 3
+        MOVE 3 TO CFG-GZIP-LEVEL
+    END-IF
+    IF CFG-GZIP-LEVEL < 0
+        MOVE 0 TO CFG-GZIP-LEVEL
+    END-IF
     GOBACK.
 
 *> nec-max-body bytes: the largest request body taken; 16 MiB unless set.
@@ -856,12 +888,28 @@ WORKER-MAIN.
     MOVE 0 TO TM-SIB(TM-CAP)
     MOVE 1 TO TM-FREE
     IF CFG-GZIP-LEVEL > 0
-        CALL "libdeflate_alloc_compressor" USING BY VALUE CFG-GZIP-LEVEL
-            RETURNING CALL-RESULT
-        SET GZ-COMPRESSOR TO CALL-RESULT
+        *> ISA-L's stream, the buffer its level works in - the header's default
+        *> size for the level - and the output
+        CALL "malloc" USING BY VALUE ZS-BYTES RETURNING CALL-RESULT
+        SET ZS-PTR TO CALL-RESULT
+        SET ADDRESS OF ZS TO ZS-PTR
+        EVALUATE CFG-GZIP-LEVEL
+            WHEN 1
+                MOVE 282624 TO ZLEVEL-SIZE      *> ISAL_DEF_LVL1_DEFAULT
+            WHEN 2
+                MOVE 331776 TO ZLEVEL-SIZE      *> ISAL_DEF_LVL2_DEFAULT
+            WHEN OTHER
+                MOVE 348160 TO ZLEVEL-SIZE      *> ISAL_DEF_LVL3_DEFAULT
+        END-EVALUATE
+        CALL "malloc" USING BY VALUE ZLEVEL-SIZE RETURNING CALL-RESULT
+        SET ZLEVEL-PTR TO CALL-RESULT
         MOVE 262144 TO ZBUF-CAP
         CALL "malloc" USING BY VALUE ZBUF-CAP RETURNING CALL-RESULT
         SET ZBUF-PTR TO CALL-RESULT
+        IF ZS-PTR = NULL OR ZLEVEL-PTR = NULL OR ZBUF-PTR = NULL
+            DISPLAY "necronomicon: no memory for gzip" UPON SYSERR
+            STOP RUN
+        END-IF
     END-IF
     IF CFG-PORT > 0
         DIVIDE CFG-PORT BY 256 GIVING LA-PORT-HI REMAINDER LA-PORT-LO
@@ -915,7 +963,9 @@ OPEN-LISTENER.
 
 OPEN-TLS.
     *> OpenSSL does the handshake and the records: TLS 1.2 and 1.3, the 1.2 suites
-    *> limited to ECDHE with an AEAD cipher.
+    *> limited to ECDHE with an AEAD cipher. Over TLS 1.3 the kernel takes the
+    *> sending side once the handshake is done, when it can (kTLS, the tls module):
+    *> SSL_OP_ENABLE_KTLS, and nec-tls-info keeps the receiving side in OpenSSL.
     CALL "TLS_server_method" RETURNING CALL-RESULT
     SET SSL-METHOD TO CALL-RESULT
     CALL "SSL_CTX_new" USING BY VALUE SSL-METHOD RETURNING CALL-RESULT
@@ -927,6 +977,11 @@ OPEN-TLS.
     CALL "SSL_CTX_ctrl" USING BY VALUE SSL-CTX BY VALUE SSL-CTRL-READ-AHEAD
         BY VALUE 1 BY VALUE 0 RETURNING CALL-RESULT
     CALL "SSL_CTX_set_cipher_list" USING BY VALUE SSL-CTX BY REFERENCE TLS-CIPHERS
+        RETURNING CALL-RESULT
+    CALL "SSL_CTX_set_options" USING BY VALUE SSL-CTX BY VALUE KTLS-OPTION
+        RETURNING CALL-RESULT
+    SET TLS-INFO-CB TO ENTRY "nec-tls-info"
+    CALL "SSL_CTX_set_info_callback" USING BY VALUE SSL-CTX BY VALUE TLS-INFO-CB
         RETURNING CALL-RESULT
     CALL "SSL_CTX_use_certificate_chain_file" USING BY VALUE SSL-CTX BY REFERENCE CFG-CERT
         RETURNING CALL-RESULT
@@ -991,6 +1046,7 @@ EVENT-LOOP.
             EVALUATE CN-KIND(CX)
                 WHEN "C"
                 WHEN "T"
+                WHEN "K"
                     *> output waiting goes first; then a handshake, or requests
                     EVALUATE TRUE
                         WHEN CN-OUT-LEN(CX) > 0
@@ -1085,6 +1141,15 @@ TLS-HANDSHAKE.
     CALL "SSL_do_handshake" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
     IF RESULT = 1
         MOVE "R" TO CN-STATE(CX)
+        *> when the kernel took the keys for sending, responses go to the socket
+        *> as they are and it makes the records; OpenSSL still reads them
+        CALL "SSL_get_wbio" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
+        SET WBIO TO CALL-RESULT
+        CALL "BIO_ctrl" USING BY VALUE WBIO BY VALUE BIO-GET-KTLS-SEND BY VALUE 0
+            BY VALUE 0 RETURNING CALL-RESULT
+        IF RESULT > 0
+            MOVE "K" TO CN-KIND(CX)
+        END-IF
         MOVE SOCK TO IN-EVENT-FD
         CALL "epoll_ctl" USING BY VALUE EPOLL-FD BY VALUE EPOLL-CTL-MOD BY VALUE SOCK
             BY REFERENCE IN-EVENT RETURNING CALL-RESULT
@@ -1146,7 +1211,7 @@ READ-REQUESTS.
             EXIT PARAGRAPH
         END-IF
         *> OpenSSL may hold records it read ahead; the socket will not say so
-        IF CN-KIND(CX) NOT = "T" OR CN-STATE(CX) NOT = "R" OR CN-OUT-LEN(CX) > 0
+        IF CN-KIND(CX) = "C" OR CN-STATE(CX) NOT = "R" OR CN-OUT-LEN(CX) > 0
             EXIT PERFORM
         END-IF
         CALL "SSL_has_pending" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
@@ -2573,21 +2638,31 @@ WRITE-NUMBER.
     END-PERFORM.
 
 GZIP-BODY.
-    *> the body, gzipped with libdeflate when that makes it smaller
-    CALL "libdeflate_gzip_compress_bound" USING BY VALUE GZ-COMPRESSOR BY VALUE BODY-LEN
-        RETURNING CALL-RESULT
-    MOVE CALL-RESULT-64 TO Z-BOUND
-    IF Z-BOUND > ZBUF-CAP
-        MOVE Z-BOUND TO ZBUF-CAP
-        CALL "realloc" USING BY VALUE ZBUF-PTR BY VALUE ZBUF-CAP RETURNING CALL-RESULT
+    *> the body, gzipped by ISA-L in one stateless deflate when that makes it
+    *> smaller: the output may take as many bytes as the body has, and a body
+    *> whose gzip does not fit there (STATELESS_OVERFLOW) goes out as it is
+    IF BODY-LEN > ZBUF-CAP
+        CALL "realloc" USING BY VALUE ZBUF-PTR BY VALUE BODY-LEN RETURNING CALL-RESULT
+        IF CALL-RESULT = NULL
+            EXIT PARAGRAPH
+        END-IF
         SET ZBUF-PTR TO CALL-RESULT
+        MOVE BODY-LEN TO ZBUF-CAP
     END-IF
-    CALL "libdeflate_gzip_compress" USING BY VALUE GZ-COMPRESSOR BY VALUE BODY-PTR
-        BY VALUE BODY-LEN BY VALUE ZBUF-PTR BY VALUE ZBUF-CAP RETURNING CALL-RESULT
-    MOVE RESULT TO Z-LEN
-    IF Z-LEN > 0 AND Z-LEN < BODY-LEN
+    CALL "isal_deflate_stateless_init" USING BY VALUE ZS-PTR RETURNING CALL-RESULT
+    MOVE CFG-GZIP-LEVEL TO ZS-LEVEL
+    SET ZS-LEVEL-BUF TO ZLEVEL-PTR
+    MOVE ZLEVEL-SIZE TO ZS-LEVEL-BUF-SIZE
+    MOVE GZIP-WRAPPER TO ZS-GZIP-FLAG
+    MOVE STREAM-ENDS TO ZS-END-OF-STREAM
+    SET ZS-NEXT-IN TO BODY-PTR
+    MOVE BODY-LEN TO ZS-AVAIL-IN
+    SET ZS-NEXT-OUT TO ZBUF-PTR
+    MOVE BODY-LEN TO ZS-AVAIL-OUT
+    CALL "isal_deflate_stateless" USING BY VALUE ZS-PTR RETURNING CALL-RESULT
+    IF RESULT = 0 AND ZS-TOTAL-OUT < BODY-LEN
         SET BODY-PTR TO ZBUF-PTR
-        MOVE Z-LEN TO BODY-LEN
+        MOVE ZS-TOTAL-OUT TO BODY-LEN
         MOVE "Y" TO Z-USED
     END-IF.
 
@@ -2652,8 +2727,9 @@ FLUSH-OUT.
 
 IO-SEND.
     *> IO-LEN bytes from SRC-PTR. IO-N: bytes sent, -1 when the socket is full,
-    *> -2 when the connection failed
-    IF CN-KIND(CX) = "C"
+    *> -2 when the connection failed. Over kTLS the kernel encrypts what is sent:
+    *> the bytes go to the socket as they are, as on a plain connection.
+    IF CN-KIND(CX) = "C" OR CN-KIND(CX) = "K"
         CALL "syscall" USING BY VALUE SYS-SENDTO BY VALUE SOCK BY VALUE SRC-PTR
             BY VALUE IO-LEN BY VALUE MSG-NOSIGNAL BY VALUE 0 BY VALUE 0
             RETURNING CALL-RESULT
@@ -2790,7 +2866,7 @@ SERVE-WAITING.
     *> requests that came while the connection waited - for its handler, or to be
     *> writable: kept in its buffer, or, over TLS, read ahead by OpenSSL, which
     *> epoll does not see
-    IF CN-KIND(CX) = "T"
+    IF CN-KIND(CX) = "T" OR CN-KIND(CX) = "K"
         CALL "SSL_has_pending" USING BY VALUE CN-SSL(CX) RETURNING CALL-RESULT
         IF RESULT NOT = 0
             PERFORM READ-REQUESTS
@@ -3062,3 +3138,48 @@ MELD.
     MOVE TM-CHILD(MA) TO TM-SIB(MB)
     MOVE MB TO TM-CHILD(MA)
     MOVE MA TO MR.
+END PROGRAM necronomicon.
+
+*> OpenSSL's info callback on the TLS context, called at every step of a
+*> handshake with the SSL and two ints (where, ret) that are never touched here.
+*> SSL_OP_ENABLE_KTLS lets OpenSSL give each direction to the kernel when that
+*> direction's keys are installed. Only sending is wanted: decrypting in the
+*> kernel costs more per request than it saves. A TLS 1.3 server installs its
+*> write keys after sending its Finished and its read keys after reading the
+*> client's, with callbacks between the two: once the kernel encrypts the sends,
+*> the option goes, and reading stays with OpenSSL. TLS 1.2 installs the read
+*> keys first, so a 1.2 connection keeps both directions in OpenSSL.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-tls-info.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+78 BIO-GET-KTLS-SEND   VALUE 73.            *> BIO_CTRL_GET_KTLS_SEND
+78 TLS1-3-VERSION      VALUE 772.
+01 CALL-RESULT         USAGE POINTER.
+01 CALL-RESULT-PARTS REDEFINES CALL-RESULT.
+   05 RESULT           BINARY-LONG.
+   05 FILLER           BINARY-LONG.
+01 TLS-SSL             USAGE POINTER.
+01 TLS-WBIO            USAGE POINTER.
+01 KTLS-OPTION         BINARY-DOUBLE VALUE 8.    *> SSL_OP_ENABLE_KTLS
+LINKAGE SECTION.
+01 THE-SSL             PIC X.               *> only its address is used
+PROCEDURE DIVISION USING THE-SSL.
+    SET TLS-SSL TO ADDRESS OF THE-SSL
+    CALL "SSL_get_wbio" USING BY VALUE TLS-SSL RETURNING CALL-RESULT
+    SET TLS-WBIO TO CALL-RESULT
+    CALL "BIO_ctrl" USING BY VALUE TLS-WBIO BY VALUE BIO-GET-KTLS-SEND BY VALUE 0
+        BY VALUE 0 RETURNING CALL-RESULT
+    IF RESULT > 0
+        CALL "SSL_clear_options" USING BY VALUE TLS-SSL BY VALUE KTLS-OPTION
+            RETURNING CALL-RESULT
+        GOBACK
+    END-IF
+    *> before the version is chosen SSL_version is TLS_ANY_VERSION, above 1.3
+    CALL "SSL_version" USING BY VALUE TLS-SSL RETURNING CALL-RESULT
+    IF RESULT < TLS1-3-VERSION
+        CALL "SSL_clear_options" USING BY VALUE TLS-SSL BY VALUE KTLS-OPTION
+            RETURNING CALL-RESULT
+    END-IF
+    GOBACK.
+END PROGRAM nec-tls-info.

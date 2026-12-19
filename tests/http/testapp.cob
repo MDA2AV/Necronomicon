@@ -9,6 +9,7 @@ WORKING-STORAGE SECTION.
 01 TLS-PORT                BINARY-LONG.
 01 CERT-PATH               PIC X(256).
 01 KEY-PATH                PIC X(256).
+01 GZIP-LEVEL              BINARY-LONG VALUE 2.
 PROCEDURE DIVISION.
     CALL "nec-route" USING "GET"  "/"               "hello-root"
     CALL "nec-route" USING "GET"  "/sum?a&b"        "hello-sum"
@@ -19,6 +20,7 @@ PROCEDURE DIVISION.
     CALL "nec-route" USING "POST" "/json"           "test-json"
     CALL "nec-use" USING "test-guard"
     CALL "nec-use-after" USING "test-stamp"
+    CALL "nec-gzip" USING GZIP-LEVEL
     MOVE SPACES TO ENV-VALUE
     ACCEPT ENV-VALUE FROM ENVIRONMENT "NEC_TLS_PORT"
     IF ENV-VALUE NOT = SPACES
