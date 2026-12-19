@@ -56,8 +56,6 @@ WORKING-STORAGE SECTION.
 78 SIG-BLOCK           VALUE 0.
 78 SIG-SETMASK         VALUE 2.
 78 PR-SET-PDEATHSIG    VALUE 1.
-78 PR-SET-TIMERSLACK   VALUE 29.           *> a timed wait wakes when it is due, not up
-                                           *> to 50 us later, as Linux lets it by default
 *> OpenSSL
 78 SSL-CTRL-MODE       VALUE 33.
 78 SSL-CTRL-READ-AHEAD VALUE 41.
@@ -220,7 +218,6 @@ WORKING-STORAGE SECTION.
       10 EV-PAD        BINARY-LONG.
 01 EVENT-COUNT         BINARY-LONG.
 01 EVENT-I             BINARY-LONG.
-01 SINCE-TIMERS        BINARY-LONG VALUE 0.   *> events served since timers last ran
 01 EMPTY-BYTE          PIC X VALUE SPACE.     *> an empty SSL_write's buffer
 01 SOCK                  BINARY-LONG.         *> the connection at hand
 01 CX                  BINARY-LONG.         *> its row in CONNS: SOCK + 1
@@ -894,8 +891,6 @@ WORKER-MAIN.
         RETURNING CALL-RESULT
     CALL "prctl" USING BY VALUE PR-SET-PDEATHSIG BY VALUE SIG-KILL BY VALUE 0 BY VALUE 0
         BY VALUE 0 RETURNING CALL-RESULT
-    CALL "prctl" USING BY VALUE PR-SET-TIMERSLACK BY VALUE 1 BY VALUE 0 BY VALUE 0
-        BY VALUE 0 RETURNING CALL-RESULT
     PERFORM PIN-WORKER
     CALL "getppid" RETURNING CALL-RESULT
     IF RESULT NOT = PARENT-PID
@@ -1115,18 +1110,8 @@ EVENT-LOOP.
                 WHEN "S"
                     PERFORM ACCEPT-CONNECTION
             END-EVALUATE
-            *> timers that come due while a batch is served go out between its
-            *> events, every 8, rather than after the whole batch
-            ADD 1 TO SINCE-TIMERS
-            IF SINCE-TIMERS >= 8
-                MOVE ZERO TO SINCE-TIMERS
-                IF TM-ROOT NOT = 0
-                    PERFORM RUN-TIMERS
-                END-IF
-            END-IF
         END-PERFORM
         IF TM-ROOT NOT = 0
-            MOVE ZERO TO SINCE-TIMERS
             PERFORM RUN-TIMERS
         END-IF
     END-PERFORM.
