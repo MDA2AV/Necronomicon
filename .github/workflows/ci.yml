@@ -1,0 +1,33 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    # GnuCOBOL 3.2, as Debian 13 packages it
+    container: debian:trixie-slim
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends gnucobol3 make gcc libssl-dev \
+            libdeflate-dev python3 git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          make
+          cobc -x -free -O2 -fstatic-call -I copy -A -Wno-builtin-declaration-mismatch \
+            -o build/hello examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
+      - name: HTTP/1.1
+        run: python3 tests/http/run.py build/hello
+      - name: JSON
+        # HttpArena's json profile: its document generator, its validator's cases
+        # and JSONTestSuite, from its scripts directory
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/http-arena/HttpArena /tmp/httparena
+          git -C /tmp/httparena sparse-checkout set scripts
+          sh tests/json/build.sh
+          python3 tests/json/run.py --httparena /tmp/httparena
