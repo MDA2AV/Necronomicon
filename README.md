@@ -73,6 +73,8 @@ END PROGRAM sum.
 - **JSON.** A document model: a strict RFC 8259 parser into a table of nodes, a writer
   back to text, and calls to build and change documents. Keys and strings are copies
   the document owns, unescaped; numbers are integers, or reals held as exact decimals.
+  And COBOL records written as JSON, the way `JSON GENERATE` writes them, from a
+  shape described once.
 
 ## Building
 
@@ -152,6 +154,31 @@ and `NJ-INT-VALUE`. An array's or object's `NJ-LEN` children are `NJ-SLOT(NJ-AT)
 onwards, so reordering them is moving slots; a real is `NJ-INT-VALUE` times ten to
 the power `NJ-LEN`. A handler changes values in place; the writer writes what is
 there.
+
+### Records
+
+A record is written as JSON from its shape: its members - their keys, kinds and
+fields - described once, on the record itself (or a table's first element), under
+an 01 of your own with `COPY "nec-json-shape.cpy"`. Keys and punctuation are
+encoded then; `nec-json-generate` writes a record of that layout as a fragment and a
+value per member.
+
+| Call | |
+|---|---|
+| `nec-shape` shape record | a new shape, for records laid out like record |
+| `nec-shape-int` shape key field | a `BINARY-LONG` member |
+| `nec-shape-long` shape key field | a `BINARY-DOUBLE` member |
+| `nec-shape-bool` shape key field | a `PIC X` member: true when `Y` |
+| `nec-shape-text` shape key field length | the first length bytes of a `PIC X` field |
+| `nec-shape-texts` shape key element text length count | an array of texts: a table's first element, its text and length fields, and the count |
+| `nec-shape-records` shape key element-shape element count | an array of records: a table's first element, written with element-shape (begun on that element), and the count |
+| `nec-shape-object` shape key ... `nec-shape-end` shape | the members between go in an object under key |
+| `nec-shape-plain-text`, `nec-shape-plain-texts` | the same, with a plain mark beside each text: `P` when it has nothing JSON escapes |
+| `nec-json-generate` shape record sink | the record as JSON, added to a sink such as `NEC-OUT` |
+
+A text is looked at byte by byte for what JSON escapes, unless its plain mark says
+there is nothing to - as `nec-json` marks the strings it parses (`NJ-STR-PLAIN`):
+the record can carry that mark along with the string. Up to 63 members a shape.
 
 ## Tests
 
