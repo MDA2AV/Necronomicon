@@ -119,7 +119,7 @@ def run():
     print("[routes]")
     st, h, b = get(b"/")
     check("GET / is 200 text/plain", st == 200 and h.get("content-type") == "text/plain" and b.startswith(b"Ph'nglui"), (st, h, b))
-    check("Server and Date headers", h.get("server") == "Necronomicon" and h.get("date", "").endswith("GMT"), h)
+    check("a Date header, no Server header", h.get("server") is None and h.get("date", "").endswith("GMT"), h)
     st, h, b = get(b"/sum?a=13&b=42")
     check("query parameters bound", (st, b) == (200, b"55"), (st, b))
     st, h, b = get(b"/sum?b=42&x=1&a=-50")

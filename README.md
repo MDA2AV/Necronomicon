@@ -58,8 +58,8 @@ END PROGRAM sum.
   connection waits, and so do requests pipelined behind it, and the handler is called
   again when the time is up. Deadlines sit in a pairing heap, and the loop's wait
   (`epoll_pwait2`) lasts until the earliest. Nothing ticks while there is nothing to do.
-- **Responses.** `Server`, `Date` (written once a second), `Content-Type`,
-  `Content-Length`, then the handler's own headers. Responses to a connection's
+- **Responses.** `Date` (written once a second), `Content-Type`, `Content-Length`,
+  then the handler's own headers; no `Server` header unless the handler adds one. Responses to a connection's
   pipelined requests go out in one `send`.
 - **gzip.** `nec-gzip` compresses text, JSON and HTML responses of 256 bytes or more
   with libdeflate, for requests whose `Accept-Encoding` allows gzip, and adds

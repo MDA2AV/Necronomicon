@@ -311,7 +311,7 @@ WORKING-STORAGE SECTION.
 *> ── The response ────────────────────────────────────────────────────────────
 01 SL-200              PIC X(17) VALUE "HTTP/1.1 200 OK" & X"0D0A".
 01 SERVER-DATE.                             *> refreshed when the second changes
-   05 FILLER           PIC X(28) VALUE "Server: Necronomicon" & X"0D0A" & "Date: ".
+   05 FILLER           PIC X(6)  VALUE "Date: ".
    05 SD-DATE          PIC X(29) VALUE "Thu, 01 Jan 1970 00:00:00 GMT".
    05 FILLER           PIC X(2)  VALUE X"0D0A".
 01 CT-TEXT             PIC X(26) VALUE "Content-Type: text/plain" & X"0D0A".
@@ -2410,8 +2410,8 @@ FINISH-RESPONSE.
     ELSE
         PERFORM WRITE-STATUS-LINE
     END-IF
-    MOVE SERVER-DATE TO OUTB(W:59)
-    ADD 59 TO W
+    MOVE SERVER-DATE TO OUTB(W:37)
+    ADD 37 TO W
     EVALUATE TRUE
         WHEN NEC-TYPE-TEXT
             MOVE CT-TEXT TO OUTB(W:26)
