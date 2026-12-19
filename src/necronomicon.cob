@@ -87,8 +87,15 @@ WORKING-STORAGE SECTION.
 01 ONE                 BINARY-LONG VALUE 1. *> a loop's start: a MOVE of a literal goes
 01 MINUS-ONE           BINARY-LONG VALUE -1.  *> through libcob
 01 MINUS-ONE-64        BINARY-DOUBLE VALUE -1.
+01 MINUS-TWO           BINARY-LONG VALUE -2.
+01 RBUF-SIZE           BINARY-LONG VALUE 65536.
+01 SIZE-4096           BINARY-LONG VALUE 4096.
+01 ST-400              BINARY-SHORT UNSIGNED VALUE 400.
+01 ST-413              BINARY-SHORT UNSIGNED VALUE 413.
+01 ST-431              BINARY-SHORT UNSIGNED VALUE 431.
+01 ST-501              BINARY-SHORT UNSIGNED VALUE 501.
+01 ST-505              BINARY-SHORT UNSIGNED VALUE 505.
 01 INT-ONE             BINARY-LONG VALUE 1. *> setsockopt's "on"
-01 BILLION             BINARY-DOUBLE VALUE 1000000000.
 01 STATUS-200          BINARY-SHORT UNSIGNED VALUE 200.
 01 STATUS-404          BINARY-SHORT UNSIGNED VALUE 404.
 01 STATUS-405          BINARY-SHORT UNSIGNED VALUE 405.
@@ -207,6 +214,9 @@ WORKING-STORAGE SECTION.
 *> every scan for a line's end, which then needs no other test to stay in BUF.
 01 RBUF                PIC X(65552).
 01 BUF-PTR             USAGE POINTER.
+01 BUF-PTR-PARTS REDEFINES BUF-PTR.
+   05 BUF-PTR-LOW      BINARY-LONG.         *> what memchr finds, less this, is
+   05 FILLER           BINARY-LONG.         *> where in BUF: in 32 bits, plain C
 01 BUF-OWNED           PIC X.               *> Y: the connection's own buffer, N: RBUF
 01 BLEN                BINARY-LONG.         *> bytes in BUF
 01 BCAP                BINARY-LONG.
@@ -263,7 +273,7 @@ WORKING-STORAGE SECTION.
 01 DIGITS-SEEN         BINARY-LONG.
 01 CH-X                PIC X.
 01 CH-N REDEFINES CH-X BINARY-CHAR UNSIGNED.     *> a byte's code
-01 HEX-VAL             BINARY-LONG.
+01 HEX-VAL             BINARY-CHAR UNSIGNED.
 01 CHUNK-SIZE          BINARY-LONG.
 01 BODY-TOTAL          BINARY-LONG.
 01 BODY-AT             BINARY-LONG.
@@ -327,12 +337,18 @@ WORKING-STORAGE SECTION.
 01 STARTED             PIC X.
 
 *> ── The clock ───────────────────────────────────────────────────────────────
+*> struct timespec, 64 bits a field; seconds since boot and nanoseconds both fit
+*> the low half, where the arithmetic is done in 32 bits
 01 NOW-TS.
-   05 NOW-SEC          BINARY-DOUBLE.
-   05 NOW-NSEC         BINARY-DOUBLE.
+   05 NOW-SEC          BINARY-LONG.
+   05 FILLER           BINARY-LONG.
+   05 NOW-NSEC         BINARY-LONG.
+   05 FILLER           BINARY-LONG.
 01 WAIT-TS.
-   05 WAIT-SEC         BINARY-DOUBLE.
-   05 WAIT-NSEC        BINARY-DOUBLE.
+   05 WAIT-SEC-64      BINARY-DOUBLE.
+   05 WAIT-NSEC-64     BINARY-DOUBLE.
+01 WAIT-SEC            BINARY-LONG.
+01 WAIT-NSEC           BINARY-LONG.
 01 WALL-SECONDS        BINARY-DOUBLE.
 01 SHOWN-SECONDS       BINARY-DOUBLE VALUE -1.
 01 TM-STRUCT           PIC X(64).           *> struct tm
@@ -340,15 +356,19 @@ WORKING-STORAGE SECTION.
 01 DATE-FORMAT         PIC X(32) VALUE Z"%a, %d %b %Y %H:%M:%S GMT".
 *> a millisecond count under 1,000, in nanoseconds
 01 MS-NS-TABLE.
-   05 MS-NS            BINARY-DOUBLE OCCURS 1000.
+   05 MS-NS            BINARY-LONG OCCURS 1000.
 01 MS-LEFT             BINARY-DOUBLE.
-01 MS-SECONDS          BINARY-DOUBLE.
+01 MS-LEFT-PARTS REDEFINES MS-LEFT.
+   05 MS-LEFT-LOW      BINARY-LONG.         *> MS-LEFT, once under 1,000
+   05 FILLER           BINARY-LONG.
+01 MS-LEFT32           BINARY-LONG.
+01 MS-SECONDS          BINARY-LONG.
 
 *> ── Timers: a pairing heap of deadlines ────────────────────────────────────
 01 TM-PTR              USAGE POINTER.
 01 PAIRS-PTR           USAGE POINTER.
 01 TM-CAP              BINARY-LONG.
-01 TM-BYTES            BINARY-DOUBLE.       *> TM-CAP rows of 56 bytes
+01 TM-BYTES            BINARY-DOUBLE.       *> TM-CAP rows of 48 bytes
 01 PAIRS-BYTES         BINARY-DOUBLE.       *> TM-CAP entries of 4
 01 TM-ROOT             BINARY-LONG VALUE 0.
 01 TM-FREE             BINARY-LONG VALUE 0.
@@ -423,8 +443,8 @@ LINKAGE SECTION.
 *> the timers
 01 TIMERS.
    05 TM OCCURS 16777216.
-      10 TM-SEC        BINARY-DOUBLE.       *> the deadline, on CLOCK_MONOTONIC
-      10 TM-NSEC       BINARY-DOUBLE.
+      10 TM-SEC        BINARY-LONG.         *> the deadline, on CLOCK_MONOTONIC
+      10 TM-NSEC       BINARY-LONG.
       10 TM-STATE      BINARY-DOUBLE.
       10 TM-HANDLER    USAGE PROGRAM-POINTER.
       10 TM-CHILD      BINARY-LONG.
@@ -706,7 +726,7 @@ WORKER-MAIN.
     CALL "malloc" USING BY VALUE NS-CAP OF NEC-OUT RETURNING CALL-RESULT
     SET NS-PTR OF NEC-OUT TO CALL-RESULT
     MOVE 1024 TO TM-CAP
-    MOVE 57344 TO TM-BYTES
+    MOVE 49152 TO TM-BYTES
     MOVE 4096 TO PAIRS-BYTES
     CALL "calloc" USING BY VALUE TM-BYTES BY VALUE 1 RETURNING CALL-RESULT
     SET TM-PTR TO CALL-RESULT
@@ -963,7 +983,8 @@ READ-REQUESTS.
             PERFORM CLOSE-CONNECTION
             EXIT PARAGRAPH
         END-IF
-        COMPUTE IO-LEN = BCAP - BLEN
+        MOVE BCAP TO IO-LEN
+        SUBTRACT BLEN FROM IO-LEN
         PERFORM IO-RECV
         EVALUATE TRUE
             WHEN IO-N > 0
@@ -1003,7 +1024,7 @@ USE-INPUT.
     IF CN-IN-PTR(CX) = NULL
         SET BUF-PTR TO ADDRESS OF RBUF
         MOVE ZERO TO BLEN
-        MOVE RBUF-CAP TO BCAP
+        MOVE RBUF-SIZE TO BCAP
         MOVE "N" TO BUF-OWNED
         IF CN-NEED(CX) > BCAP
             MOVE CN-NEED(CX) TO NEW-CAP
@@ -1015,7 +1036,8 @@ USE-INPUT.
         MOVE CN-IN-CAP(CX) TO BCAP
         MOVE "Y" TO BUF-OWNED
         IF BLEN >= BCAP OR CN-NEED(CX) > BCAP
-            ADD BCAP BCAP GIVING NEW-CAP
+            MOVE BCAP TO NEW-CAP
+            ADD BCAP TO NEW-CAP
             IF CN-NEED(CX) > NEW-CAP
                 MOVE CN-NEED(CX) TO NEW-CAP
             END-IF
@@ -1027,7 +1049,8 @@ USE-INPUT.
 GROW-INPUT.
     *> the connection's own buffer, NEW-CAP bytes: a request larger than the head
     *> and body a worker takes is refused
-    COMPUTE IO-LEN = CFG-MAX-BODY + MAX-HEAD
+    MOVE CFG-MAX-BODY TO IO-LEN
+    ADD MAX-HEAD TO IO-LEN
     IF NEW-CAP > IO-LEN
         IF BLEN >= IO-LEN OR CN-NEED(CX) > IO-LEN
             MOVE "Y" TO DEAD
@@ -1035,7 +1058,8 @@ GROW-INPUT.
         END-IF
         MOVE IO-LEN TO NEW-CAP
     END-IF
-    COMPUTE IO-LEN = NEW-CAP + SLACK
+    MOVE NEW-CAP TO IO-LEN
+    ADD SLACK TO IO-LEN
     IF BUF-OWNED = "Y"
         CALL "realloc" USING BY VALUE CN-IN-PTR(CX) BY VALUE IO-LEN RETURNING CALL-RESULT
     ELSE
@@ -1053,7 +1077,9 @@ GROW-INPUT.
 KEEP-INPUT.
     *> BUF(KEEP-FROM:) is the start of a request still coming, or requests waiting
     *> for a parked one: the connection keeps them in its own buffer
-    COMPUTE KEEP-LEN = BLEN - KEEP-FROM + 1
+    MOVE BLEN TO KEEP-LEN
+    SUBTRACT KEEP-FROM FROM KEEP-LEN
+    ADD 1 TO KEEP-LEN
     IF KEEP-LEN <= 0
         PERFORM DROP-INPUT
         EXIT PARAGRAPH
@@ -1067,14 +1093,15 @@ KEEP-INPUT.
         MOVE KEEP-LEN TO CN-IN-LEN(CX)
         EXIT PARAGRAPH
     END-IF
-    MOVE 4096 TO NEW-CAP
+    MOVE SIZE-4096 TO NEW-CAP
     IF KEEP-LEN > NEW-CAP
         MOVE KEEP-LEN TO NEW-CAP
     END-IF
     IF CN-NEED(CX) > NEW-CAP
         MOVE CN-NEED(CX) TO NEW-CAP
     END-IF
-    COMPUTE IO-LEN = NEW-CAP + SLACK
+    MOVE NEW-CAP TO IO-LEN
+    ADD SLACK TO IO-LEN
     CALL "malloc" USING BY VALUE IO-LEN RETURNING CALL-RESULT
     SET CN-IN-PTR(CX) TO CALL-RESULT
     SET ADDRESS OF HOLD TO CN-IN-PTR(CX)
@@ -1099,9 +1126,9 @@ IO-RECV.
         MOVE RESULT TO IO-N
         IF IO-N < 0
             IF SYS-ERRNO = E-AGAIN OR SYS-ERRNO = E-INTR
-                MOVE -1 TO IO-N
+                MOVE MINUS-ONE TO IO-N
             ELSE
-                MOVE -2 TO IO-N
+                MOVE MINUS-TWO TO IO-N
             END-IF
         END-IF
         EXIT PARAGRAPH
@@ -1115,13 +1142,13 @@ IO-RECV.
     CALL "SSL_get_error" USING BY VALUE CN-SSL(CX) BY VALUE IO-N RETURNING CALL-RESULT
     EVALUATE RESULT
         WHEN SSL-WANT-READ
-            MOVE -1 TO IO-N
+            MOVE MINUS-ONE TO IO-N
         WHEN SSL-WANT-WRITE
-            MOVE -1 TO IO-N
+            MOVE MINUS-ONE TO IO-N
         WHEN SSL-ZERO-RETURN
-            MOVE 0 TO IO-N
+            MOVE ZERO TO IO-N
         WHEN OTHER
-            MOVE -2 TO IO-N
+            MOVE MINUS-TWO TO IO-N
     END-EVALUATE.
 
 SERVE-BUFFER.
@@ -1240,7 +1267,7 @@ PARSE-REQUEST.
             IF BUF(P:1) = X"0A" OR P = P0
                 PERFORM REFUSE-BAD-REQUEST
             ELSE
-                MOVE 501 TO R-STATUS
+                MOVE ST-501 TO R-STATUS
                 PERFORM REFUSE-REQUEST
             END-IF
             EXIT PARAGRAPH
@@ -1420,7 +1447,8 @@ READ-VERSION.
             SUBTRACT 1 FROM VALUE-END
         END-IF
     END-IF
-    COMPUTE VALUE-LEN = VALUE-END - P
+    MOVE VALUE-END TO VALUE-LEN
+    SUBTRACT P FROM VALUE-LEN
     EVALUATE TRUE
         WHEN VALUE-LEN NOT = 8
             PERFORM REFUSE-BAD-REQUEST
@@ -1429,7 +1457,7 @@ READ-VERSION.
         WHEN BUF(P:8) = "HTTP/1.0"
             SET NEC-HTTP-10 TO TRUE
         WHEN BUF(P:5) = "HTTP/"
-            MOVE 505 TO R-STATUS
+            MOVE ST-505 TO R-STATUS
             PERFORM REFUSE-REQUEST
         WHEN OTHER
             PERFORM REFUSE-BAD-REQUEST
@@ -1440,14 +1468,15 @@ READ-VERSION.
 CHECK-HEAD-SIZE.
     *> the head has not all come: wait for more, unless it is too large already
     MOVE "I" TO R-STATE
-    COMPUTE Q = BLEN - P0
+    MOVE BLEN TO Q
+    SUBTRACT P0 FROM Q
     IF Q >= MAX-HEAD
-        MOVE 431 TO R-STATUS
+        MOVE ST-431 TO R-STATUS
         PERFORM REFUSE-REQUEST
     END-IF.
 
 REFUSE-BAD-REQUEST.
-    MOVE 400 TO R-STATUS
+    MOVE ST-400 TO R-STATUS
     PERFORM REFUSE-REQUEST.
 
 REFUSE-REQUEST.
@@ -1479,9 +1508,15 @@ READ-HEADER.
         ADD 1 TO P
     END-PERFORM
     MOVE P TO VALUE-AT
-    PERFORM UNTIL BUF(P:1) = X"0A"
-        ADD 1 TO P
-    END-PERFORM
+    *> the line's end: memchr finds its LF, or the scans' stop
+    MOVE BEND TO IO-LEN
+    SUBTRACT P FROM IO-LEN
+    ADD 1 TO IO-LEN
+    CALL "memchr" USING BY REFERENCE BUF(P:) BY VALUE 10 BY VALUE IO-LEN
+        RETURNING CALL-RESULT
+    MOVE RESULT TO P
+    SUBTRACT BUF-PTR-LOW FROM P
+    ADD 1 TO P
     IF P > BLEN
         ADD 1 TO P                              *> not all here
         EXIT PARAGRAPH
@@ -1498,7 +1533,7 @@ READ-HEADER.
     MOVE VALUE-END TO VALUE-LEN
     SUBTRACT VALUE-AT FROM VALUE-LEN
     IF NEC-HEADER-COUNT >= MAX-HEADERS
-        MOVE 431 TO R-STATUS
+        MOVE ST-431 TO R-STATUS
         PERFORM REFUSE-REQUEST
         EXIT PARAGRAPH
     END-IF
@@ -1549,9 +1584,13 @@ READ-HEADER.
                 PERFORM TAKE-ACCEPT-ENCODING
             END-IF
         WHEN 17
-            PERFORM LOWER-NAME
-            IF NAME-LC(1:17) = "transfer-encoding"
+            IF BUF(NAME-AT:17) = "Transfer-Encoding"
                 PERFORM TAKE-TRANSFER-ENCODING
+            ELSE
+                PERFORM LOWER-NAME
+                IF NAME-LC(1:17) = "transfer-encoding"
+                    PERFORM TAKE-TRANSFER-ENCODING
+                END-IF
             END-IF
     END-EVALUATE.
 
@@ -1584,7 +1623,7 @@ TAKE-CONTENT-LENGTH.
             EXIT PARAGRAPH
         END-IF
         IF VALUE-LEN > 9
-            MOVE 413 TO R-STATUS                *> a billion bytes or more
+            MOVE ST-413 TO R-STATUS                *> a billion bytes or more
             PERFORM REFUSE-REQUEST
             EXIT PARAGRAPH
         END-IF
@@ -1609,7 +1648,7 @@ TAKE-CONTENT-LENGTH.
         EXIT PARAGRAPH
     END-IF
     IF NUM32 > CFG-MAX-BODY
-        MOVE 413 TO R-STATUS
+        MOVE ST-413 TO R-STATUS
         PERFORM REFUSE-REQUEST
         EXIT PARAGRAPH
     END-IF
@@ -1617,15 +1656,25 @@ TAKE-CONTENT-LENGTH.
 
 READ-DIGITS.
     *> the decimal digits at BUF(Q:), up to VALUE-END: NUM, NUM-OK; Q is left past
-    *> them. Ten times a number is its double, doubled twice, plus its double.
-    MOVE ZERO TO NUM DIGITS-SEEN
+    *> them. Nine are summed in 32 bits, where ADD is plain C; ten times a number is
+    *> its double, doubled twice, plus its double. More than nine take the long way.
+    MOVE ZERO TO NUM32 DIGITS-SEEN
     MOVE "N" TO NUM-OK
-    PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) < "0" OR BUF(Q:1) > "9"
-        MOVE NUM TO NUM-COPY
-        ADD NUM TO NUM
-        ADD NUM TO NUM
-        ADD NUM-COPY TO NUM
-        ADD NUM TO NUM
+    PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) < "0" OR BUF(Q:1) > "9" OR DIGITS-SEEN = 9
+        MOVE NUM32 TO NUM32-COPY
+        ADD NUM32 TO NUM32
+        ADD NUM32 TO NUM32
+        ADD NUM32-COPY TO NUM32
+        ADD NUM32 TO NUM32
+        MOVE BUF(Q:1) TO CH-X
+        ADD CH-N TO NUM32
+        SUBTRACT 48 FROM NUM32
+        ADD 1 TO Q DIGITS-SEEN
+    END-PERFORM
+    MOVE ZERO TO NUM
+    ADD NUM32 TO NUM
+    PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) < "0" OR BUF(Q:1) > "9" OR DIGITS-SEEN > 18
+        MULTIPLY 10 BY NUM
         MOVE BUF(Q:1) TO CH-X
         ADD CH-N TO NUM
         SUBTRACT 48 FROM NUM
@@ -1651,11 +1700,15 @@ TAKE-CONNECTION.
 
 TAKE-TRANSFER-ENCODING.
     *> chunked is the coding a server must know; any other is not implemented here
+    IF VALUE-LEN = 7 AND BUF(VALUE-AT:7) = "chunked"
+        MOVE "Y" TO R-CHUNKED
+        EXIT PARAGRAPH
+    END-IF
     PERFORM LOWER-VALUE
     IF VALUE-LEN = 7 AND VALUE-LC(1:7) = "chunked"
         MOVE "Y" TO R-CHUNKED
     ELSE
-        MOVE 501 TO R-STATUS
+        MOVE ST-501 TO R-STATUS
         PERFORM REFUSE-REQUEST
     END-IF.
 
@@ -1710,12 +1763,12 @@ READ-CHUNKED.
         END-IF
         ADD CHUNK-SIZE TO BODY-TOTAL
         IF BODY-TOTAL > CFG-MAX-BODY
-            MOVE 413 TO R-STATUS
+            MOVE ST-413 TO R-STATUS
             PERFORM REFUSE-REQUEST
             EXIT PARAGRAPH
         END-IF
         ADD CHUNK-SIZE TO Q
-        IF Q + 1 > BLEN
+        IF Q >= BLEN
             MOVE BEND TO Q
             ADD 1 TO Q
             EXIT PERFORM
@@ -1754,8 +1807,10 @@ READ-CHUNKED.
         ADD IO-LEN TO COPY-TO Q
         ADD 2 TO Q
     END-PERFORM
-    COMPUTE NEC-BODY-LEN = COPY-TO - BODY-AT
-    COMPUTE R-LEN = FRAME-END - P0.
+    MOVE COPY-TO TO NEC-BODY-LEN
+    SUBTRACT BODY-AT FROM NEC-BODY-LEN
+    MOVE FRAME-END TO R-LEN
+    SUBTRACT P0 FROM R-LEN.
 
 READ-CHUNK-SIZE.
     *> a chunk's size line at BUF(Q:): CHUNK-SIZE, Q left past its LF (past the
@@ -1782,7 +1837,7 @@ READ-CHUNK-SIZE.
         EXIT PARAGRAPH
     END-IF
     IF DIGITS-SEEN > 7
-        MOVE 413 TO R-STATUS                    *> 256 MiB or more in one chunk
+        MOVE ST-413 TO R-STATUS                    *> 256 MiB or more in one chunk
         PERFORM REFUSE-REQUEST
         EXIT PARAGRAPH
     END-IF
@@ -1801,7 +1856,8 @@ SEND-CONTINUE.
     *> Expect: 100-continue, with the body still to come: say to send it, once
     IF R-EXPECT = "Y" AND NEC-HTTP-11 AND CN-CONTINUED(CX) = "N"
         MOVE "Y" TO CN-CONTINUED(CX)
-        COMPUTE OUT-NEED = OUT-LEN + 25
+        MOVE OUT-LEN TO OUT-NEED
+        ADD 25 TO OUT-NEED
         PERFORM ENSURE-OUT
         MOVE CONTINUE-LINE TO OUTB(OUT-LEN + 1:25)
         ADD 25 TO OUT-LEN
@@ -1906,7 +1962,8 @@ MATCH-PATH.
             END-IF
             ADD 1 TO CAP-COUNT
             MOVE NAME-AT TO CAP-AT(CAP-COUNT)
-            COMPUTE CAP-LEN(CAP-COUNT) = Q - NAME-AT
+            MOVE Q TO CAP-LEN(CAP-COUNT)
+            SUBTRACT NAME-AT FROM CAP-LEN(CAP-COUNT)
         END-IF
     END-PERFORM
     IF Q = VALUE-END
@@ -1967,7 +2024,8 @@ SPLIT-QUERY.
         PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) = "=" OR BUF(Q:1) = "&"
             ADD 1 TO Q
         END-PERFORM
-        COMPUTE QP-NAME-LEN(QP-COUNT) = Q - QP-NAME-AT(QP-COUNT)
+        MOVE Q TO QP-NAME-LEN(QP-COUNT)
+        SUBTRACT QP-NAME-AT(QP-COUNT) FROM QP-NAME-LEN(QP-COUNT)
         IF Q < VALUE-END AND BUF(Q:1) = "="
             ADD 1 TO Q
         END-IF
@@ -1975,7 +2033,8 @@ SPLIT-QUERY.
         PERFORM UNTIL Q >= VALUE-END OR BUF(Q:1) = "&"
             ADD 1 TO Q
         END-PERFORM
-        COMPUTE QP-VALUE-LEN(QP-COUNT) = Q - QP-VALUE-AT(QP-COUNT)
+        MOVE Q TO QP-VALUE-LEN(QP-COUNT)
+        SUBTRACT QP-VALUE-AT(QP-COUNT) FROM QP-VALUE-LEN(QP-COUNT)
         ADD 1 TO Q
     END-PERFORM.
 
@@ -1992,12 +2051,25 @@ READ-ARG.
         ADD 1 TO Q
     END-IF
     PERFORM READ-DIGITS
-    IF NUM-OK = "Y" AND Q = VALUE-END
+    IF NUM-OK = "N" OR Q NOT = VALUE-END
+        EXIT PARAGRAPH
+    END-IF
+    IF DIGITS-SEEN <= 9
+        *> 32 bits: NEC-ARG-INT, the low half, holds it too
+        IF NUM-NEG = "Y"
+            MOVE ZERO TO NUM32-COPY
+            SUBTRACT NUM32 FROM NUM32-COPY
+            MOVE NUM32-COPY TO NUM32
+        END-IF
+        MOVE ZERO TO NEC-ARG-NUM(ARG-I)
+        ADD NUM32 TO NEC-ARG-NUM(ARG-I)
+        MOVE "9" TO NEC-ARG-KIND(ARG-I)
+    ELSE
         IF NUM-NEG = "Y"
             SUBTRACT NUM FROM ZERO GIVING NUM
         END-IF
         MOVE NUM TO NEC-ARG-NUM(ARG-I)
-        MOVE "9" TO NEC-ARG-KIND(ARG-I)
+        MOVE "L" TO NEC-ARG-KIND(ARG-I)
     END-IF.
 
 *> ── Responses ───────────────────────────────────────────────────────────────
@@ -2020,7 +2092,10 @@ FINISH-RESPONSE.
             PERFORM GZIP-BODY
         END-IF
     END-IF
-    COMPUTE OUT-NEED = OUT-LEN + 400 + NEC-HEADERS-LEN + BODY-LEN
+    MOVE OUT-LEN TO OUT-NEED
+    ADD 400 TO OUT-NEED
+    ADD NEC-HEADERS-LEN TO OUT-NEED
+    ADD BODY-LEN TO OUT-NEED
     PERFORM ENSURE-OUT
     MOVE OUT-LEN TO W
     ADD 1 TO W
@@ -2236,7 +2311,8 @@ FLUSH-OUT.
     *> connection waits to be writable instead of being read
     MOVE ZERO TO SENT
     PERFORM UNTIL SENT >= OUT-LEN
-        COMPUTE IO-LEN = OUT-LEN - SENT
+        MOVE OUT-LEN TO IO-LEN
+        SUBTRACT SENT FROM IO-LEN
         SET SRC-PTR TO OUT-PTR
         SET SRC-PTR UP BY SENT
         PERFORM IO-SEND
@@ -2263,12 +2339,12 @@ IO-SEND.
         MOVE RESULT TO IO-N
         IF IO-N < 0
             IF SYS-ERRNO = E-AGAIN
-                MOVE -1 TO IO-N
+                MOVE MINUS-ONE TO IO-N
             ELSE
                 IF SYS-ERRNO = E-INTR
                     MOVE ZERO TO IO-N
                 ELSE
-                    MOVE -2 TO IO-N
+                    MOVE MINUS-TWO TO IO-N
                 END-IF
             END-IF
         END-IF
@@ -2282,14 +2358,15 @@ IO-SEND.
     END-IF
     CALL "SSL_get_error" USING BY VALUE CN-SSL(CX) BY VALUE IO-N RETURNING CALL-RESULT
     IF RESULT = SSL-WANT-WRITE OR RESULT = SSL-WANT-READ
-        MOVE -1 TO IO-N
+        MOVE MINUS-ONE TO IO-N
     ELSE
-        MOVE -2 TO IO-N
+        MOVE MINUS-TWO TO IO-N
     END-IF.
 
 HOLD-OUTPUT.
     *> OUTB(SENT + 1:) waits in the connection's own buffer until it can be written
-    COMPUTE KEEP-LEN = OUT-LEN - SENT
+    MOVE OUT-LEN TO KEEP-LEN
+    SUBTRACT SENT FROM KEEP-LEN
     IF CN-OUT-PTR(CX) = NULL
         COMPUTE IO-LEN = KEEP-LEN + SLACK
         CALL "malloc" USING BY VALUE IO-LEN RETURNING CALL-RESULT
@@ -2320,7 +2397,8 @@ HOLD-OUTPUT.
 SEND-PENDING.
     *> the connection is writable again: send what it kept, then read it again
     PERFORM UNTIL CN-OUT-OFF(CX) >= CN-OUT-LEN(CX)
-        COMPUTE IO-LEN = CN-OUT-LEN(CX) - CN-OUT-OFF(CX)
+        MOVE CN-OUT-LEN(CX) TO IO-LEN
+        SUBTRACT CN-OUT-OFF(CX) FROM IO-LEN
         SET SRC-PTR TO CN-OUT-PTR(CX)
         SET SRC-PTR UP BY CN-OUT-OFF(CX)
         PERFORM IO-SEND
@@ -2399,9 +2477,11 @@ PARK.
         SUBTRACT 1000 FROM MS-LEFT
         ADD 1 TO TM-SEC(TI)
     END-PERFORM
-    ADD MS-NS(MS-LEFT + 1) TO TM-NSEC(TI)
-    IF TM-NSEC(TI) >= BILLION
-        SUBTRACT BILLION FROM TM-NSEC(TI)
+    MOVE MS-LEFT-LOW TO MS-LEFT32
+    ADD 1 TO MS-LEFT32
+    ADD MS-NS(MS-LEFT32) TO TM-NSEC(TI)
+    IF TM-NSEC(TI) >= 1000000000
+        SUBTRACT 1000000000 FROM TM-NSEC(TI)
         ADD 1 TO TM-SEC(TI)
     END-IF
     MOVE SOCK TO TM-FD(TI)
@@ -2502,11 +2582,13 @@ SET-WAIT.
     MOVE TM-NSEC(TM-ROOT) TO WAIT-NSEC
     SUBTRACT NOW-NSEC FROM WAIT-NSEC
     IF WAIT-NSEC < 0
-        ADD BILLION TO WAIT-NSEC
+        ADD 1000000000 TO WAIT-NSEC
         SUBTRACT 1 FROM WAIT-SEC
     END-IF
-    IF WAIT-SEC < 0
-        MOVE ZERO TO WAIT-SEC WAIT-NSEC
+    MOVE ZERO TO WAIT-SEC-64 WAIT-NSEC-64
+    IF WAIT-SEC >= 0
+        ADD WAIT-SEC TO WAIT-SEC-64
+        ADD WAIT-NSEC TO WAIT-NSEC-64
     END-IF.
 
 TIMER-NEW.

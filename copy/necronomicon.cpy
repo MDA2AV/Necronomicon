@@ -35,9 +35,13 @@
       10 NEC-ARG-AT            BINARY-LONG.    *> 0 when the request has none
       10 NEC-ARG-LEN           BINARY-LONG.
       10 NEC-ARG-NUM           BINARY-DOUBLE.  *> the value, when NEC-ARG-IS-NUM
+      10 FILLER REDEFINES NEC-ARG-NUM.
+         15 NEC-ARG-INT        BINARY-LONG.    *> the same, when NEC-ARG-IS-INT
+         15 FILLER             BINARY-LONG.
       10 NEC-ARG-KIND          PIC X.
          88 NEC-ARG-ABSENT     VALUE " ".
-         88 NEC-ARG-IS-NUM     VALUE "9".      *> a whole number, maybe negative
+         88 NEC-ARG-IS-NUM     VALUE "9" "L".  *> a whole number, maybe negative
+         88 NEC-ARG-IS-INT     VALUE "9".      *> of nine digits at most: NEC-ARG-INT
          88 NEC-ARG-IS-TEXT    VALUE "X".
    05 NEC-HEADER-COUNT         BINARY-LONG.
    05 NEC-HEADER OCCURS 64.
