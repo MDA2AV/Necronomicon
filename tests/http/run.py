@@ -586,7 +586,8 @@ def tls_close_after_large():
     clean = False
     try:
         while True:
-            c = s.recv(65536)
+            time.sleep(0.001)                   # slow, so the server's last send finds TCP full
+            c = s.recv(4096)
             if not c:
                 clean = True                    # close_notify: recv returned b""
                 break
