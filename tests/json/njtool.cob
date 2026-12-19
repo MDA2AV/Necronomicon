@@ -7,6 +7,8 @@
 *>                                 parse error prints "error CODE at POS" and
 *>                                 exits with status 2.
 *>   njtool --bench FILE K COUNT   parse, reorder and write, COUNT times
+*>   njtool --parse FILE COUNT     parse, COUNT times
+*>   njtool --reorder FILE K COUNT parse once, reorder COUNT times
 *>   njtool --dataset FILE N COUNT FILE's items, each given a "total", written
 *>                                 COUNT times as {"items": the first N, "count": N}
 IDENTIFICATION DIVISION.
@@ -64,10 +66,9 @@ WORKING-STORAGE SECTION.
 01 RO-NODE             BINARY-LONG.
 01 RO-N                BINARY-LONG.
 01 RO-R                BINARY-LONG.
-01 RO-SRC              BINARY-LONG.
-01 RO-DST              BINARY-LONG.
-01 RO-FROM             BINARY-LONG.
-01 RO-BYTES            BINARY-LONG.
+01 RO-LO               BINARY-LONG.
+01 RO-HI               BINARY-LONG.
+01 RO-T                BINARY-LONG.
 01 RO-J                BINARY-LONG.
 01 RO-DV               BINARY-LONG.
 01 RO-DIVISORS.
@@ -76,17 +77,10 @@ WORKING-STORAGE SECTION.
    05 RO-CACHED OCCURS 65536.
       10 RO-SEEN       BINARY-LONG.
       10 RO-MOD        BINARY-LONG.
-01 RO-TMP-PTR          USAGE POINTER VALUE NULL.
-01 RO-TMP-CAP          BINARY-LONG VALUE 0.
-01 RO-TMP-SIZE         BINARY-DOUBLE.
 
 LINKAGE SECTION.
 COPY "nec-json-nodes.cpy".
 01 FILE-BYTES          PIC X(268435456).
-01 RO-SLOT-BYTES       PIC X(268435456).
-01 RO-TMP-AREA.
-   05 RO-TMP           BINARY-LONG OCCURS 67108864.
-01 RO-TMP-BYTES        PIC X(268435456).
 
 PROCEDURE DIVISION.
 MAIN-LINE.
@@ -111,6 +105,27 @@ MAIN-LINE.
                 CALL "nec-json-write" USING DOC ROOT OUT-SINK
             END-PERFORM
             PERFORM WRITE-OUT
+        WHEN "--reorder"
+            ACCEPT ARG-2 FROM ARGUMENT-VALUE
+            ACCEPT ARG-3 FROM ARGUMENT-VALUE
+            ACCEPT ARG-4 FROM ARGUMENT-VALUE
+            MOVE ARG-2 TO ARG-1
+            PERFORM READ-FILE
+            MOVE FUNCTION NUMVAL(ARG-3) TO K
+            MOVE FUNCTION NUMVAL(ARG-4) TO ITERATIONS
+            CALL "nec-json-parse" USING DOC FILE-BYTES BUF-LEN
+            PERFORM ITERATIONS TIMES
+                PERFORM REORDER-ARRAYS
+            END-PERFORM
+        WHEN "--parse"
+            ACCEPT ARG-2 FROM ARGUMENT-VALUE
+            ACCEPT ARG-3 FROM ARGUMENT-VALUE
+            MOVE ARG-2 TO ARG-1
+            PERFORM READ-FILE
+            MOVE FUNCTION NUMVAL(ARG-3) TO ITERATIONS
+            PERFORM ITERATIONS TIMES
+                CALL "nec-json-parse" USING DOC FILE-BYTES BUF-LEN
+            END-PERFORM
         WHEN "--dataset"
             ACCEPT ARG-2 FROM ARGUMENT-VALUE
             ACCEPT ARG-3 FROM ARGUMENT-VALUE
@@ -239,16 +254,15 @@ SET-UP-DATASET.
 
 *> ── The HttpArena json profile's transform ─────────────────────────────
 *> REORDER-ARRAYS: every array of DOC, at every depth, reversed and then
-*> rotated right by K places, K modulo its length. Each array is done in one
-*> pass over its slots: place T (from 0) takes the element that was at
-*> (R - 1 - T) mod N, R being K mod N - the element at i, reversed to
-*> N - 1 - i, then rotated to (N - 1 - i + R) mod N. K mod N is found by long
-*> division (N doubled up to K, then taken off again), once for each length
-*> in the request.
+*> rotated right by K places, K modulo its length. With R = K mod N that is
+*> the first R elements reversed in place, and the other N - R reversed in
+*> place after them: element i of the R lands at R - 1 - i, the one the
+*> reversal put at N - 1 - i, moved right by R and wrapped. K mod N is found
+*> by long division (N doubled up to K, then taken off again), once for each
+*> length in the request.
 REORDER-ARRAYS.
     SET ADDRESS OF NJ-NODES TO NJ-NODES-PTR OF DOC
     SET ADDRESS OF NJ-SLOTS TO NJ-SLOTS-PTR OF DOC
-    SET ADDRESS OF RO-SLOT-BYTES TO NJ-SLOTS-PTR OF DOC
     ADD 1 TO RO-STAMP
     MOVE ZERO TO RO-NODE
     PERFORM NJ-NODE-COUNT OF DOC TIMES
@@ -263,38 +277,27 @@ REORDER-ARRAYS.
 REORDER-ARRAY.
     MOVE NJ-LEN(RO-NODE) TO RO-N
     PERFORM K-MOD-N
-    *> the slots as they are, aside
-    IF RO-N > RO-TMP-CAP
-        MOVE RO-N TO RO-TMP-CAP
-        ADD RO-TMP-CAP TO RO-TMP-CAP
-        COMPUTE RO-TMP-SIZE = RO-TMP-CAP * 4
-        CALL "realloc" USING BY VALUE RO-TMP-PTR BY VALUE RO-TMP-SIZE RETURNING RO-TMP-PTR
-    END-IF
-    SET ADDRESS OF RO-TMP-AREA TO RO-TMP-PTR
-    SET ADDRESS OF RO-TMP-BYTES TO RO-TMP-PTR
-    MOVE NJ-AT(RO-NODE) TO RO-FROM
-    SUBTRACT 1 FROM RO-FROM
-    ADD RO-FROM TO RO-FROM
-    ADD RO-FROM TO RO-FROM
-    ADD 1 TO RO-FROM
-    MOVE RO-N TO RO-BYTES
-    ADD RO-BYTES TO RO-BYTES
-    ADD RO-BYTES TO RO-BYTES
-    MOVE RO-SLOT-BYTES(RO-FROM:RO-BYTES) TO RO-TMP-BYTES(1:RO-BYTES)
-    *> then each place takes its element
-    MOVE RO-R TO RO-SRC
-    SUBTRACT 1 FROM RO-SRC
-    IF RO-SRC < 0
-        ADD RO-N TO RO-SRC
-    END-IF
-    MOVE NJ-AT(RO-NODE) TO RO-DST
-    PERFORM RO-N TIMES
-        MOVE RO-TMP(RO-SRC + 1) TO NJ-SLOT(RO-DST)
-        ADD 1 TO RO-DST
-        SUBTRACT 1 FROM RO-SRC
-        IF RO-SRC < 0
-            ADD RO-N TO RO-SRC
-        END-IF
+    *> the first R: slots AT to AT + R - 1
+    MOVE NJ-AT(RO-NODE) TO RO-LO
+    MOVE RO-LO TO RO-HI
+    ADD RO-R TO RO-HI
+    SUBTRACT 1 FROM RO-HI
+    PERFORM REVERSE-SLOTS
+    *> the rest: AT + R to AT + N - 1
+    MOVE NJ-AT(RO-NODE) TO RO-LO
+    ADD RO-R TO RO-LO
+    MOVE NJ-AT(RO-NODE) TO RO-HI
+    ADD RO-N TO RO-HI
+    SUBTRACT 1 FROM RO-HI
+    PERFORM REVERSE-SLOTS.
+
+REVERSE-SLOTS.
+    PERFORM UNTIL RO-LO >= RO-HI
+        MOVE NJ-SLOT(RO-LO) TO RO-T
+        MOVE NJ-SLOT(RO-HI) TO NJ-SLOT(RO-LO)
+        MOVE RO-T TO NJ-SLOT(RO-HI)
+        ADD 1 TO RO-LO
+        SUBTRACT 1 FROM RO-HI
     END-PERFORM.
 
 K-MOD-N.

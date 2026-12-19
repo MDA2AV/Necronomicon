@@ -18,13 +18,15 @@
 *> NJ-INT-VALUE x 10 ** NJ-LEN - so a number is written back as the same
 *> number it was read as, with no binary rounding in between.
 *>
-*> Written for what GnuCOBOL compiles to plain C. What runs for every byte or
-*> node keeps to binary subscripts, reference modification, comparisons with
-*> literals, ADD and SUBTRACT of 32-bit values and MOVEs between items of one
-*> size. It stays away from what goes through libcob: COMPUTE, MULTIPLY and
-*> DIVIDE (decimal arithmetic on GMP), a MOVE of a numeric literal or between
-*> numbers of different sizes, the intrinsic functions, and a CALL that
-*> RETURNS into a binary item.
+*> Written for what GnuCOBOL compiles to plain C. Reading and writing run as
+*> state machines of paragraphs joined by GO TO, a jump, where a PERFORM would
+*> push a frame and return through an indirect one. What runs for every byte
+*> or node keeps to binary subscripts, reference modification, comparisons
+*> with literals, ADD and SUBTRACT of 32-bit values and MOVEs between items of
+*> one size, and these programs hold no decimal arithmetic at all: a program
+*> with any COMPUTE, MULTIPLY or DIVIDE in it allocates GMP numbers on every
+*> call, used or not. Nor does anything move a literal into a reference-
+*> modified item (libcob's cob_move): the bytes written are fields.
 
 *> ---------------------------------------------------------------------------
 *> nec-json-room: room for NEED-NODES more nodes, NEED-SLOTS more slots,
@@ -36,11 +38,15 @@ IDENTIFICATION DIVISION.
 PROGRAM-ID. nec-json-room.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
+78 MAX-ENTRIES         VALUE 80000000.      *> 24 bytes each still within 2^31
 01 WANT                BINARY-LONG.
 01 CAP-NOW             BINARY-LONG.
 01 NEW-CAP             BINARY-LONG.
+01 BYTES-32            BINARY-LONG.
+01 BYTES-8             BINARY-LONG.
 01 NEW-SIZE            BINARY-DOUBLE.
 01 NEW-PTR             USAGE POINTER.
+01 SIXTY-FOUR          BINARY-LONG VALUE 64.
 LINKAGE SECTION.
 01 J-DOC.
    COPY "nec-json.cpy".
@@ -55,11 +61,19 @@ ROOM-MAIN.
     IF WANT > NJ-NODE-CAP
         MOVE NJ-NODE-CAP TO CAP-NOW
         PERFORM NEW-CAPACITY
-        COMPUTE NEW-SIZE = NEW-CAP * 24
+        *> 24 bytes a node: 8 + 16
+        MOVE NEW-CAP TO BYTES-32
+        ADD BYTES-32 TO BYTES-32
+        ADD BYTES-32 TO BYTES-32
+        ADD BYTES-32 TO BYTES-32
+        MOVE BYTES-32 TO BYTES-8
+        ADD BYTES-8 TO BYTES-32
+        ADD BYTES-8 TO BYTES-32
+        MOVE ZERO TO NEW-SIZE
+        ADD BYTES-32 TO NEW-SIZE
         CALL "realloc" USING BY VALUE NJ-NODES-PTR BY VALUE NEW-SIZE RETURNING NEW-PTR
         IF NEW-PTR = NULL
-            MOVE 7 TO NJ-ERROR
-            GOBACK
+            GO TO OUT-OF-MEMORY
         END-IF
         SET NJ-NODES-PTR TO NEW-PTR
         MOVE NEW-CAP TO NJ-NODE-CAP
@@ -69,17 +83,17 @@ ROOM-MAIN.
     IF WANT > NJ-SLOT-CAP
         MOVE NJ-SLOT-CAP TO CAP-NOW
         PERFORM NEW-CAPACITY
-        COMPUTE NEW-SIZE = NEW-CAP * 4
+        PERFORM SIZE-TIMES-4
         CALL "realloc" USING BY VALUE NJ-SLOTS-PTR BY VALUE NEW-SIZE RETURNING NEW-PTR
         IF NEW-PTR = NULL
-            MOVE 7 TO NJ-ERROR
-            GOBACK
+            GO TO OUT-OF-MEMORY
         END-IF
         SET NJ-SLOTS-PTR TO NEW-PTR
         MOVE NEW-CAP TO NJ-SLOT-CAP
     END-IF
     MOVE NJ-BYTE-COUNT TO WANT
     ADD NEED-BYTES TO WANT
+    ADD 64 TO WANT
     IF WANT > NJ-BYTE-CAP
         MOVE NJ-BYTE-CAP TO CAP-NOW
         PERFORM NEW-CAPACITY
@@ -87,8 +101,7 @@ ROOM-MAIN.
         ADD NEW-CAP TO NEW-SIZE
         CALL "realloc" USING BY VALUE NJ-BYTES-PTR BY VALUE NEW-SIZE RETURNING NEW-PTR
         IF NEW-PTR = NULL
-            MOVE 7 TO NJ-ERROR
-            GOBACK
+            GO TO OUT-OF-MEMORY
         END-IF
         SET NJ-BYTES-PTR TO NEW-PTR
         MOVE NEW-CAP TO NJ-BYTE-CAP
@@ -97,11 +110,10 @@ ROOM-MAIN.
         MOVE NJ-STACK-CAP TO CAP-NOW
         MOVE NEED-STACK TO WANT
         PERFORM NEW-CAPACITY
-        COMPUTE NEW-SIZE = NEW-CAP * 4
+        PERFORM SIZE-TIMES-4
         CALL "realloc" USING BY VALUE NJ-STACK-PTR BY VALUE NEW-SIZE RETURNING NEW-PTR
         IF NEW-PTR = NULL
-            MOVE 7 TO NJ-ERROR
-            GOBACK
+            GO TO OUT-OF-MEMORY
         END-IF
         SET NJ-STACK-PTR TO NEW-PTR
         MOVE NEW-CAP TO NJ-STACK-CAP
@@ -114,9 +126,23 @@ NEW-CAPACITY.
     IF NEW-CAP < WANT
         MOVE WANT TO NEW-CAP
     END-IF
-    IF NEW-CAP < 64
-        MOVE 64 TO NEW-CAP
+    IF NEW-CAP < SIXTY-FOUR
+        MOVE SIXTY-FOUR TO NEW-CAP
+    END-IF
+    IF NEW-CAP > MAX-ENTRIES
+        GO TO OUT-OF-MEMORY
     END-IF.
+
+SIZE-TIMES-4.
+    MOVE NEW-CAP TO BYTES-32
+    ADD BYTES-32 TO BYTES-32
+    ADD BYTES-32 TO BYTES-32
+    MOVE ZERO TO NEW-SIZE
+    ADD BYTES-32 TO NEW-SIZE.
+
+OUT-OF-MEMORY.
+    MOVE 7 TO NJ-ERROR
+    GOBACK.
 
 END PROGRAM nec-json-room.
 
@@ -139,24 +165,20 @@ PROGRAM-ID. nec-json-parse.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
 78 MAX-DEPTH           VALUE 1024.
-78 E-END               VALUE 1.
-78 E-SYNTAX            VALUE 2.
-78 E-NUMBER            VALUE 3.
-78 E-STRING            VALUE 4.
-78 E-DEEP              VALUE 5.
-78 E-TRAILING          VALUE 6.
-78 E-MEMORY            VALUE 7.
+01 E-END               BINARY-LONG VALUE 1.
+01 E-SYNTAX            BINARY-LONG VALUE 2.
+01 E-NUMBER            BINARY-LONG VALUE 3.
+01 E-STRING            BINARY-LONG VALUE 4.
+01 E-DEEP              BINARY-LONG VALUE 5.
+01 E-TRAILING          BINARY-LONG VALUE 6.
 01 ONE                 BINARY-LONG VALUE 1.
-01 ZERO-LONG           BINARY-LONG VALUE 0.
-01 CALL-RESULT         USAGE POINTER.
-01 CALL-RESULT-PARTS REDEFINES CALL-RESULT.
-   05 RESULT           BINARY-LONG.
-   05 FILLER           BINARY-LONG.
+01 MINUS-ONE           BINARY-LONG VALUE -1.
+01 TEN                 BINARY-LONG VALUE 10.
 
 01 LEN                 BINARY-LONG.         *> the text's length
-01 LAST-4              BINARY-LONG.         *> the last place "true" or "null" can start
-01 LAST-5              BINARY-LONG.         *> "false"
-01 LAST-6              BINARY-LONG.         *> a \uXXXX's backslash, from its u
+01 TEXT-OFFSET         BINARY-LONG.         *> where the text's copy is in the work space
+01 TEXT-PTR            USAGE POINTER.
+01 ZERO-PAD            PIC X(64) VALUE LOW-VALUES.
 01 NEED                BINARY-LONG.
 01 NEED-SLOTS          BINARY-LONG.
 01 NEED-BYTES          BINARY-LONG.
@@ -167,8 +189,6 @@ WORKING-STORAGE SECTION.
 01 ERR                 BINARY-LONG.
 01 N                   BINARY-LONG.         *> the nodes made so far
 01 VAL-NODE            BINARY-LONG.         *> the value just read whole
-01 OPENED              PIC X.               *> Y: the value read opened a container
-01 DONE                PIC X.
 01 SLOT-COUNT          BINARY-LONG.
 01 BYTE-POS            BINARY-LONG.         *> the next free byte
 01 CS-TOP              BINARY-LONG.         *> children of open containers, stacked
@@ -182,15 +202,32 @@ WORKING-STORAGE SECTION.
       10 FR-NODE       BINARY-LONG.
       10 FR-BASE       BINARY-LONG.         *> CS-TOP when it opened
       10 FR-KIND       PIC X.               *> a: array, o: object
-01 KEY-AT              BINARY-LONG.         *> the key of the member being read
-01 KEY-LEN             BINARY-LONG.
-01 KEY-PLAIN           PIC X.
+*> what a new node starts as: the key read for it, no value yet. One MOVE.
+01 NODE-TEMPLATE.
+   05 NT-TYPE          PIC X.
+   05 NT-KEY-PLAIN     PIC X.
+   05 NT-STR-PLAIN     PIC X.
+   05 FILLER           PIC X.
+   05 NT-KEY-AT        BINARY-LONG.
+   05 NT-KEY-LEN       BINARY-LONG.
+   05 NT-LEN           BINARY-LONG.
+   05 NT-VALUE         BINARY-DOUBLE.
 01 STR-AT              BINARY-LONG.         *> the string just read
 01 STR-LEN             BINARY-LONG.
 01 STR-PLAIN           PIC X.               *> P: nothing in it needs escaping
 01 CH-X                PIC X.
 01 CH-N REDEFINES CH-X BINARY-CHAR UNSIGNED.
 01 CH-CLASS            PIC X.
+*> an escape's character, as a field (a literal moved into a reference-
+*> modified item goes through cob_move)
+01 CH-QUOTE            PIC X VALUE '"'.
+01 CH-BACKSLASH        PIC X VALUE "\".
+01 CH-SLASH            PIC X VALUE "/".
+01 CH-BS               PIC X VALUE X"08".
+01 CH-FF               PIC X VALUE X"0C".
+01 CH-NL               PIC X VALUE X"0A".
+01 CH-CR               PIC X VALUE X"0D".
+01 CH-TAB              PIC X VALUE X"09".
 *> what a byte is inside a string: . content, Q the closing quote, B a
 *> backslash, C a control byte; position v + 1 is byte v
 01 STR-CLASSES         PIC X(256) VALUE
@@ -222,7 +259,7 @@ WORKING-STORAGE SECTION.
 01 MS                  BINARY-LONG.         *> where the kept fraction digits start
 01 LF                  BINARY-LONG.
 01 SIG                 BINARY-LONG.
-01 FRAC-DIGITS                  BINARY-LONG.
+01 FRAC-DIGITS         BINARY-LONG.
 01 A                   BINARY-LONG.
 01 A2                  BINARY-LONG.
 01 NUM9-TEXT           PIC X(9).
@@ -231,17 +268,9 @@ WORKING-STORAGE SECTION.
    05 NUM18S-SIGN      PIC X.
    05 NUM18S-DIGITS    PIC X(18).
 01 NUM18S REDEFINES NUM18S-TEXT PIC S9(18) SIGN LEADING SEPARATE.
-*> numbers past 18 digits, through the C library: rare
-01 FB-TEXT             PIC X(520).
-01 FB-OUT              PIC X(48).
-01 FB-FORMAT-IN        PIC X(4) VALUE Z"%lf".
-01 FB-FORMAT-OUT       PIC X(6) VALUE Z"%.17g".
-01 FB-DOUBLE           USAGE COMP-2.
-01 FB-I                BINARY-LONG.
-01 FB-INT-AT           BINARY-LONG.
-01 FB-INT-LEN          BINARY-LONG.
-01 FB-FRAC-AT          BINARY-LONG.
-01 FB-FRAC-LEN         BINARY-LONG.
+01 WIDE-MANTISSA       BINARY-DOUBLE.
+01 WIDE-POWER          BINARY-LONG.
+01 WIDE-STATUS         BINARY-LONG.
 
 *> \u escapes
 01 H3                  BINARY-LONG.
@@ -254,6 +283,10 @@ WORKING-STORAGE SECTION.
 01 U2                  BINARY-LONG.
 01 U1                  BINARY-LONG.
 01 BV                  BINARY-LONG.         *> a byte's value, being made
+01 C128                BINARY-LONG VALUE 128.
+01 C192                BINARY-LONG VALUE 192.
+01 C224                BINARY-LONG VALUE 224.
+01 C240                BINARY-LONG VALUE 240.
 01 HEX-VALUES.
    05 HEX-VAL          BINARY-LONG OCCURS 256.
 01 SMALL-TABLES.
@@ -265,6 +298,11 @@ WORKING-STORAGE SECTION.
    05 BYTE-CHAR        PIC X OCCURS 256.
 01 SET-UP-DONE         PIC X VALUE "N".
 01 I                   BINARY-LONG.
+01 V                   BINARY-LONG.
+01 V4                  BINARY-LONG.
+01 V16                 BINARY-LONG.
+01 VSHR                BINARY-LONG.
+01 VAND                BINARY-LONG.
 
 LINKAGE SECTION.
 01 J-DOC.
@@ -276,6 +314,7 @@ COPY "nec-json-nodes.cpy".
    05 J-CS             BINARY-LONG OCCURS 67108864.
 01 J-STACK-BYTES       PIC X(268435456).
 01 J-SLOT-BYTES        PIC X(268435456).
+01 T-TEXT              PIC X(268435456).    *> the text, copied, and zeros after it
 
 PROCEDURE DIVISION USING J-DOC J-TEXT J-LEN.
 PARSE-MAIN.
@@ -287,9 +326,19 @@ PARSE-MAIN.
     IF LEN < 0
         MOVE ZERO TO LEN
     END-IF
+    *> nodes, slots and the children's stack: one for each byte of text and
+    *> 16 more; bytes: the text's and 64 more, so that a short string can be
+    *> copied 32 bytes at a time. The work space also holds the text, copied,
+    *> with 64 zero bytes after it: a zero byte is no whitespace, no token and
+    *> no string content, so every scan stops at it and none counts bytes.
     MOVE LEN TO NEED
     ADD 16 TO NEED
-    MOVE NEED TO NEED-SLOTS NEED-BYTES NEED-STACK
+    MOVE NEED TO NEED-SLOTS
+    MOVE LEN TO NEED-BYTES
+    ADD 64 TO NEED-BYTES
+    MOVE NEED TO NEED-STACK
+    ADD NEED TO NEED-STACK
+    ADD 64 TO NEED-STACK
     CALL "nec-json-room" USING J-DOC NEED NEED-SLOTS NEED-BYTES NEED-STACK
     IF NJ-ERROR NOT = ZERO
         GOBACK
@@ -300,18 +349,23 @@ PARSE-MAIN.
     SET ADDRESS OF NJ-BYTES TO NJ-BYTES-PTR
     SET ADDRESS OF J-STACK TO NJ-STACK-PTR
     SET ADDRESS OF J-STACK-BYTES TO NJ-STACK-PTR
-    MOVE LEN TO LAST-4
-    SUBTRACT 3 FROM LAST-4
-    MOVE LEN TO LAST-5
-    SUBTRACT 4 FROM LAST-5
-    MOVE LEN TO LAST-6
-    SUBTRACT 6 FROM LAST-6
+    MOVE NEED TO TEXT-OFFSET
+    ADD TEXT-OFFSET TO TEXT-OFFSET
+    ADD TEXT-OFFSET TO TEXT-OFFSET
+    SET TEXT-PTR TO NJ-STACK-PTR
+    SET TEXT-PTR UP BY TEXT-OFFSET
+    SET ADDRESS OF T-TEXT TO TEXT-PTR
+    IF LEN > 0
+        MOVE J-TEXT(1:LEN) TO T-TEXT(1:LEN)
+    END-IF
+    MOVE ZERO-PAD TO T-TEXT(LEN + 1:64)
     MOVE ONE TO P
     MOVE ONE TO BYTE-POS
-    MOVE ZERO TO N SLOT-COUNT CS-TOP DEPTH ERR VAL-NODE KEY-AT KEY-LEN
-    MOVE "P" TO KEY-PLAIN
-    PERFORM SKIP-WS
-    PERFORM PARSE-TEXT
+    MOVE ZERO TO N SLOT-COUNT CS-TOP DEPTH ERR VAL-NODE
+    MOVE SPACES TO NODE-TEMPLATE
+    MOVE "P" TO NT-KEY-PLAIN NT-STR-PLAIN
+    MOVE ZERO TO NT-KEY-AT NT-KEY-LEN NT-LEN NT-VALUE
+    PERFORM VALUE-START THRU PARSE-EXIT
     MOVE N TO NJ-NODE-COUNT
     MOVE SLOT-COUNT TO NJ-SLOT-COUNT
     MOVE BYTE-POS TO NJ-BYTE-COUNT
@@ -326,117 +380,283 @@ PARSE-MAIN.
     GOBACK.
 
 SET-UP.
-    *> the hex digits' values, -1 for any other byte; the tables that split a
-    *> hex digit's bits; every byte, by its value
+    *> the hex digits' values (-1 for any other byte); the bits of a hex
+    *> digit, split; every byte, by its value
+    MOVE ZERO TO CH-N
     PERFORM VARYING I FROM 1 BY 1 UNTIL I > 256
-        MOVE -1 TO HEX-VAL(I)
-        MOVE FUNCTION CHAR(I) TO BYTE-CHAR(I)
+        MOVE MINUS-ONE TO HEX-VAL(I)
+        MOVE CH-X TO BYTE-CHAR(I)
+        IF I < 256
+            ADD 1 TO CH-N
+        END-IF
     END-PERFORM
+    MOVE ZERO TO V
     PERFORM VARYING I FROM 49 BY 1 UNTIL I > 58
-        COMPUTE HEX-VAL(I) = I - 49
+        MOVE V TO HEX-VAL(I)
+        ADD 1 TO V
     END-PERFORM
+    MOVE TEN TO V
     PERFORM VARYING I FROM 66 BY 1 UNTIL I > 71
-        COMPUTE HEX-VAL(I) = I - 56
+        MOVE V TO HEX-VAL(I)
+        ADD 1 TO V
     END-PERFORM
+    MOVE TEN TO V
     PERFORM VARYING I FROM 98 BY 1 UNTIL I > 103
-        COMPUTE HEX-VAL(I) = I - 88
+        MOVE V TO HEX-VAL(I)
+        ADD 1 TO V
     END-PERFORM
+    MOVE ZERO TO V4 V16 VSHR VAND
     PERFORM VARYING I FROM 1 BY 1 UNTIL I > 16
-        COMPUTE TIMES-4(I) = (I - 1) * 4
-        COMPUTE TIMES-16(I) = (I - 1) * 16
-        COMPUTE SHR-2(I) = (I - 1) / 4
-        COMPUTE AND-3(I) = FUNCTION MOD(I - 1, 4)
+        MOVE V4 TO TIMES-4(I)
+        ADD 4 TO V4
+        MOVE V16 TO TIMES-16(I)
+        ADD 16 TO V16
+        MOVE VSHR TO SHR-2(I)
+        MOVE VAND TO AND-3(I)
+        ADD 1 TO VAND
+        IF VAND = 4
+            MOVE ZERO TO VAND
+            ADD 1 TO VSHR
+        END-IF
     END-PERFORM
     MOVE "Y" TO SET-UP-DONE.
 
-PARSE-TEXT.
-    *> Values one after another. A value that opens a container is followed by
-    *> the container's end or its first member; any other is whole, and
-    *> AFTER-VALUE says what comes next.
-    PERFORM FOREVER
-        PERFORM PARSE-VALUE
-        IF ERR NOT = ZERO
-            EXIT PERFORM
-        END-IF
-        IF OPENED = "Y"
-            PERFORM SKIP-WS
-            IF P > LEN
-                MOVE E-END TO ERR
-                EXIT PERFORM
-            END-IF
-            IF FR-KIND(DEPTH) = "o"
-                IF J-TEXT(P:1) = "}"
-                    PERFORM CLOSE-CONTAINER
+*> ── The reader: a state machine ───────────────────────────────────────────
+*> VALUE-START reads a value; AFTER-VALUE puts a whole one in its container
+*> and reads on; MEMBER-KEY reads an object member's key. Every way out goes
+*> through PARSE-EXIT. Past the text there are zero bytes, so nothing reads
+*> beyond it; whether a stop was the text's end is asked only on the way out.
+
+VALUE-START.
+    *> a value at P: node N
+    IF T-TEXT(P:1) <= SPACE
+        PERFORM SKIP-WS
+    END-IF
+    ADD 1 TO N
+    MOVE NODE-TEMPLATE TO NJ-NODE(N)
+    MOVE N TO VAL-NODE
+    MOVE T-TEXT(P:1) TO CH-X
+    EVALUATE CH-X
+        WHEN '"'
+            *> a string: the usual one has no escape and is copied whole
+            ADD 1 TO P
+            MOVE P TO S
+            MOVE T-TEXT(P:1) TO CH-X
+            PERFORM UNTIL STR-CLASSES(CH-N + 1:1) NOT = "."
+                ADD 1 TO P
+                MOVE T-TEXT(P:1) TO CH-X
+            END-PERFORM
+            SET NJ-STRING(N) TO TRUE
+            IF CH-X = '"'
+                MOVE P TO L
+                SUBTRACT S FROM L
+                MOVE BYTE-POS TO NJ-AT(N)
+                MOVE L TO NJ-LEN(N)
+                IF L <= 32
+                    MOVE T-TEXT(S:32) TO NJ-BYTES(BYTE-POS:32)
                 ELSE
-                    PERFORM PARSE-KEY
-                    IF ERR NOT = ZERO
-                        EXIT PERFORM
-                    END-IF
-                    EXIT PERFORM CYCLE
+                    MOVE T-TEXT(S:L) TO NJ-BYTES(BYTE-POS:L)
                 END-IF
-            ELSE
-                IF J-TEXT(P:1) = "]"
-                    PERFORM CLOSE-CONTAINER
-                ELSE
-                    MOVE ZERO TO KEY-AT KEY-LEN
-                    EXIT PERFORM CYCLE
-                END-IF
+                ADD L TO BYTE-POS
+                ADD 1 TO P
+                GO TO AFTER-VALUE
             END-IF
-        END-IF
-        PERFORM AFTER-VALUE
-        IF ERR NOT = ZERO OR DONE = "Y"
-            EXIT PERFORM
-        END-IF
-    END-PERFORM.
+            MOVE BYTE-POS TO STR-AT
+            MOVE "P" TO STR-PLAIN
+            PERFORM READ-ESCAPED-STRING
+            IF ERR NOT = ZERO
+                GO TO PARSE-EXIT
+            END-IF
+            MOVE STR-AT TO NJ-AT(N)
+            MOVE STR-LEN TO NJ-LEN(N)
+            MOVE STR-PLAIN TO NJ-STR-PLAIN(N)
+            GO TO AFTER-VALUE
+        WHEN "0" THRU "9"
+        WHEN "-"
+            PERFORM PARSE-NUMBER
+            IF ERR NOT = ZERO
+                GO TO PARSE-EXIT
+            END-IF
+            GO TO AFTER-VALUE
+        WHEN "{"
+            GO TO OBJECT-OPEN
+        WHEN "["
+            GO TO ARRAY-OPEN
+        WHEN "t"
+            IF T-TEXT(P:4) = "true"
+                SET NJ-TRUE(N) TO TRUE
+                ADD 4 TO P
+                GO TO AFTER-VALUE
+            END-IF
+        WHEN "f"
+            IF T-TEXT(P:5) = "false"
+                SET NJ-FALSE(N) TO TRUE
+                ADD 5 TO P
+                GO TO AFTER-VALUE
+            END-IF
+        WHEN "n"
+            IF T-TEXT(P:4) = "null"
+                SET NJ-NULL(N) TO TRUE
+                ADD 4 TO P
+                GO TO AFTER-VALUE
+            END-IF
+    END-EVALUATE
+    GO TO BAD-BYTE.
+
+OBJECT-OPEN.
+    IF DEPTH >= MAX-DEPTH
+        MOVE E-DEEP TO ERR
+        GO TO PARSE-EXIT
+    END-IF
+    SET NJ-OBJECT(N) TO TRUE
+    ADD 1 TO DEPTH
+    MOVE N TO FR-NODE(DEPTH)
+    MOVE CS-TOP TO FR-BASE(DEPTH)
+    MOVE "o" TO FR-KIND(DEPTH)
+    ADD 1 TO P
+    IF T-TEXT(P:1) <= SPACE
+        PERFORM SKIP-WS
+    END-IF
+    IF T-TEXT(P:1) = "}"
+        PERFORM CLOSE-CONTAINER
+        GO TO AFTER-VALUE
+    END-IF
+    GO TO MEMBER-KEY.
+
+ARRAY-OPEN.
+    IF DEPTH >= MAX-DEPTH
+        MOVE E-DEEP TO ERR
+        GO TO PARSE-EXIT
+    END-IF
+    SET NJ-ARRAY(N) TO TRUE
+    ADD 1 TO DEPTH
+    MOVE N TO FR-NODE(DEPTH)
+    MOVE CS-TOP TO FR-BASE(DEPTH)
+    MOVE "a" TO FR-KIND(DEPTH)
+    ADD 1 TO P
+    IF T-TEXT(P:1) <= SPACE
+        PERFORM SKIP-WS
+    END-IF
+    IF T-TEXT(P:1) = "]"
+        PERFORM CLOSE-CONTAINER
+        GO TO AFTER-VALUE
+    END-IF
+    MOVE ZERO TO NT-KEY-AT NT-KEY-LEN
+    GO TO VALUE-START.
 
 AFTER-VALUE.
     *> VAL-NODE is whole. At depth 0 it is the document; inside a container it
     *> joins the container's children, and then a comma means another value and
-    *> a closing bracket closes the container - itself a whole value then.
-    MOVE "N" TO DONE
-    PERFORM FOREVER
-        IF DEPTH = 0
-            PERFORM SKIP-WS
-            IF P <= LEN
-                MOVE E-TRAILING TO ERR
-            END-IF
-            MOVE "Y" TO DONE
-            EXIT PERFORM
+    *> a closing bracket closes the container - a whole value itself then.
+    IF DEPTH = 0
+        GO TO DOCUMENT-END
+    END-IF
+    ADD 1 TO CS-TOP
+    MOVE VAL-NODE TO J-CS(CS-TOP).
+
+AFTER-VALUE-NEXT.
+    MOVE T-TEXT(P:1) TO CH-X
+    IF CH-X = ","
+        ADD 1 TO P
+        IF FR-KIND(DEPTH) = "o"
+            GO TO MEMBER-KEY
         END-IF
-        ADD 1 TO CS-TOP
-        MOVE VAL-NODE TO J-CS(CS-TOP)
+        MOVE ZERO TO NT-KEY-AT NT-KEY-LEN
+        GO TO VALUE-START
+    END-IF
+    IF CH-X = "]"
+        IF FR-KIND(DEPTH) = "a"
+            PERFORM CLOSE-CONTAINER
+            GO TO AFTER-VALUE
+        END-IF
+        GO TO BAD-BYTE
+    END-IF
+    IF CH-X = "}"
+        IF FR-KIND(DEPTH) = "o"
+            PERFORM CLOSE-CONTAINER
+            GO TO AFTER-VALUE
+        END-IF
+        GO TO BAD-BYTE
+    END-IF
+    IF CH-X = SPACE OR CH-X = X"0A" OR CH-X = X"0D" OR CH-X = X"09"
         PERFORM SKIP-WS
-        IF P > LEN
-            MOVE E-END TO ERR
-            EXIT PERFORM
+        GO TO AFTER-VALUE-NEXT
+    END-IF
+    GO TO BAD-BYTE.
+
+MEMBER-KEY.
+    *> a member's key and its colon; its value follows
+    IF T-TEXT(P:1) NOT = '"'
+        IF T-TEXT(P:1) <= SPACE
+            PERFORM SKIP-WS
         END-IF
-        EVALUATE J-TEXT(P:1)
-            WHEN ","
-                ADD 1 TO P
-                PERFORM SKIP-WS
-                IF FR-KIND(DEPTH) = "o"
-                    PERFORM PARSE-KEY
-                ELSE
-                    MOVE ZERO TO KEY-AT KEY-LEN
-                END-IF
-                EXIT PERFORM
-            WHEN "]"
-                IF FR-KIND(DEPTH) NOT = "a"
-                    MOVE E-SYNTAX TO ERR
-                    EXIT PERFORM
-                END-IF
-                PERFORM CLOSE-CONTAINER
-            WHEN "}"
-                IF FR-KIND(DEPTH) NOT = "o"
-                    MOVE E-SYNTAX TO ERR
-                    EXIT PERFORM
-                END-IF
-                PERFORM CLOSE-CONTAINER
-            WHEN OTHER
-                MOVE E-SYNTAX TO ERR
-                EXIT PERFORM
-        END-EVALUATE
-    END-PERFORM.
+        IF T-TEXT(P:1) NOT = '"'
+            GO TO BAD-BYTE
+        END-IF
+    END-IF
+    ADD 1 TO P
+    MOVE P TO S
+    MOVE T-TEXT(P:1) TO CH-X
+    PERFORM UNTIL STR-CLASSES(CH-N + 1:1) NOT = "."
+        ADD 1 TO P
+        MOVE T-TEXT(P:1) TO CH-X
+    END-PERFORM
+    IF CH-X = '"'
+        *> no escape in it: the usual
+        MOVE P TO L
+        SUBTRACT S FROM L
+        MOVE BYTE-POS TO NT-KEY-AT
+        MOVE L TO NT-KEY-LEN
+        MOVE "P" TO NT-KEY-PLAIN
+        IF L <= 32
+            MOVE T-TEXT(S:32) TO NJ-BYTES(BYTE-POS:32)
+        ELSE
+            MOVE T-TEXT(S:L) TO NJ-BYTES(BYTE-POS:L)
+        END-IF
+        ADD L TO BYTE-POS
+        ADD 1 TO P
+    ELSE
+        MOVE BYTE-POS TO STR-AT
+        MOVE "P" TO STR-PLAIN
+        PERFORM READ-ESCAPED-STRING
+        IF ERR NOT = ZERO
+            GO TO PARSE-EXIT
+        END-IF
+        MOVE STR-AT TO NT-KEY-AT
+        MOVE STR-LEN TO NT-KEY-LEN
+        MOVE STR-PLAIN TO NT-KEY-PLAIN
+    END-IF
+    IF T-TEXT(P:1) = ":"
+        ADD 1 TO P
+        GO TO VALUE-START
+    END-IF
+    IF T-TEXT(P:1) <= SPACE
+        PERFORM SKIP-WS
+    END-IF
+    IF T-TEXT(P:1) NOT = ":"
+        GO TO BAD-BYTE
+    END-IF
+    ADD 1 TO P
+    GO TO VALUE-START.
+
+DOCUMENT-END.
+    PERFORM SKIP-WS
+    IF P <= LEN
+        MOVE E-TRAILING TO ERR
+    END-IF
+    GO TO PARSE-EXIT.
+
+BAD-BYTE.
+    *> a byte that cannot be where it is - or the end of the text
+    IF P > LEN
+        MOVE E-END TO ERR
+    ELSE
+        MOVE E-SYNTAX TO ERR
+    END-IF
+    GO TO PARSE-EXIT.
+
+PARSE-EXIT.
+    EXIT.
 
 CLOSE-CONTAINER.
     *> P is at the closing bracket of the innermost container: its children,
@@ -466,168 +686,22 @@ CLOSE-CONTAINER.
     SUBTRACT 1 FROM DEPTH
     ADD 1 TO P.
 
-PARSE-VALUE.
-    *> the value at P becomes node N, with the key read for it
-    MOVE "N" TO OPENED
-    IF P > LEN
-        MOVE E-END TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    ADD 1 TO N
-    MOVE N TO VAL-NODE
-    MOVE KEY-AT TO NJ-KEY-AT(N)
-    MOVE KEY-LEN TO NJ-KEY-LEN(N)
-    MOVE KEY-PLAIN TO NJ-KEY-PLAIN(N)
-    MOVE "P" TO NJ-STR-PLAIN(N)
-    MOVE ZERO TO NJ-LEN(N) NJ-INT-VALUE(N)
-    EVALUATE J-TEXT(P:1)
-        WHEN '"'
-            PERFORM PARSE-STRING
-            SET NJ-STRING(N) TO TRUE
-            MOVE STR-AT TO NJ-AT(N)
-            MOVE STR-LEN TO NJ-LEN(N)
-            MOVE STR-PLAIN TO NJ-STR-PLAIN(N)
-        WHEN "{"
-            IF DEPTH >= MAX-DEPTH
-                MOVE E-DEEP TO ERR
-                EXIT PARAGRAPH
-            END-IF
-            SET NJ-OBJECT(N) TO TRUE
-            ADD 1 TO DEPTH
-            MOVE N TO FR-NODE(DEPTH)
-            MOVE CS-TOP TO FR-BASE(DEPTH)
-            MOVE "o" TO FR-KIND(DEPTH)
-            ADD 1 TO P
-            MOVE "Y" TO OPENED
-        WHEN "["
-            IF DEPTH >= MAX-DEPTH
-                MOVE E-DEEP TO ERR
-                EXIT PARAGRAPH
-            END-IF
-            SET NJ-ARRAY(N) TO TRUE
-            ADD 1 TO DEPTH
-            MOVE N TO FR-NODE(DEPTH)
-            MOVE CS-TOP TO FR-BASE(DEPTH)
-            MOVE "a" TO FR-KIND(DEPTH)
-            ADD 1 TO P
-            MOVE "Y" TO OPENED
-        WHEN "t"
-            IF P <= LAST-4 AND J-TEXT(P:4) = "true"
-                SET NJ-TRUE(N) TO TRUE
-                ADD 4 TO P
-            ELSE
-                MOVE E-SYNTAX TO ERR
-            END-IF
-        WHEN "f"
-            IF P <= LAST-5 AND J-TEXT(P:5) = "false"
-                SET NJ-FALSE(N) TO TRUE
-                ADD 5 TO P
-            ELSE
-                MOVE E-SYNTAX TO ERR
-            END-IF
-        WHEN "n"
-            IF P <= LAST-4 AND J-TEXT(P:4) = "null"
-                SET NJ-NULL(N) TO TRUE
-                ADD 4 TO P
-            ELSE
-                MOVE E-SYNTAX TO ERR
-            END-IF
-        WHEN "-"
-        WHEN "0" THRU "9"
-            PERFORM PARSE-NUMBER
-        WHEN OTHER
-            MOVE E-SYNTAX TO ERR
-    END-EVALUATE.
-
-PARSE-KEY.
-    *> a member's key and its colon; P is left at its value
-    IF P > LEN
-        MOVE E-END TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    IF J-TEXT(P:1) NOT = '"'
-        MOVE E-SYNTAX TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    PERFORM PARSE-STRING
-    IF ERR NOT = ZERO
-        EXIT PARAGRAPH
-    END-IF
-    MOVE STR-AT TO KEY-AT
-    MOVE STR-LEN TO KEY-LEN
-    MOVE STR-PLAIN TO KEY-PLAIN
-    PERFORM SKIP-WS
-    IF P > LEN
-        MOVE E-END TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    IF J-TEXT(P:1) NOT = ":"
-        MOVE E-SYNTAX TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    ADD 1 TO P
-    PERFORM SKIP-WS.
-
 SKIP-WS.
-    *> past space, tab, LF and CR; every byte a token starts with is above space
-    PERFORM UNTIL P > LEN
-        IF J-TEXT(P:1) > SPACE
-            EXIT PERFORM
-        END-IF
-        IF J-TEXT(P:1) NOT = SPACE AND J-TEXT(P:1) NOT = X"0A"
-           AND J-TEXT(P:1) NOT = X"0D" AND J-TEXT(P:1) NOT = X"09"
-            EXIT PERFORM
-        END-IF
+    *> past space, tab, LF and CR
+    PERFORM UNTIL T-TEXT(P:1) NOT = SPACE AND T-TEXT(P:1) NOT = X"0A"
+                  AND T-TEXT(P:1) NOT = X"0D" AND T-TEXT(P:1) NOT = X"09"
         ADD 1 TO P
     END-PERFORM.
 
 *> ── Strings ──────────────────────────────────────────────────────────────
 
-PARSE-STRING.
-    *> the string whose quote is at P, unescaped into the bytes: STR-AT,
-    *> STR-LEN, and STR-PLAIN P when nothing in it needs escaping on the way
-    *> out. P is left past the closing quote.
-    ADD 1 TO P
-    MOVE P TO S
-    MOVE BYTE-POS TO STR-AT
-    MOVE "P" TO STR-PLAIN
-    PERFORM SCAN-STRING
-    IF P > LEN
-        MOVE E-END TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    IF CH-X = '"'
-        *> no escape before the closing quote: the usual
-        MOVE P TO L
-        SUBTRACT S FROM L
-        IF L > 0
-            MOVE J-TEXT(S:L) TO NJ-BYTES(BYTE-POS:L)
-            ADD L TO BYTE-POS
-        END-IF
-        MOVE L TO STR-LEN
-        ADD 1 TO P
-        EXIT PARAGRAPH
-    END-IF
-    PERFORM PARSE-ESCAPED-STRING.
-
-SCAN-STRING.
-    *> to the first byte at P that is not plain content: a quote, a backslash
-    *> or a control byte, left in CH-X
-    PERFORM UNTIL P > LEN
-        MOVE J-TEXT(P:1) TO CH-X
-        IF STR-CLASSES(CH-N + 1:1) NOT = "."
-            EXIT PERFORM
-        END-IF
-        ADD 1 TO P
-    END-PERFORM.
-
-PARSE-ESCAPED-STRING.
+READ-ESCAPED-STRING.
     *> runs of plain content between escapes; S is where the run at hand starts
     PERFORM FOREVER
         MOVE P TO L
         SUBTRACT S FROM L
         IF L > 0
-            MOVE J-TEXT(S:L) TO NJ-BYTES(BYTE-POS:L)
+            MOVE T-TEXT(S:L) TO NJ-BYTES(BYTE-POS:L)
             ADD L TO BYTE-POS
         END-IF
         MOVE STR-CLASSES(CH-N + 1:1) TO CH-CLASS
@@ -638,82 +712,83 @@ PARSE-ESCAPED-STRING.
                 ADD 1 TO P
                 EXIT PERFORM
             WHEN "B"
-                PERFORM PARSE-ESCAPE
+                PERFORM READ-ESCAPE
                 IF ERR NOT = ZERO
                     EXIT PERFORM
                 END-IF
             WHEN OTHER
-                MOVE E-STRING TO ERR
+                *> a control byte, or the text's end
+                IF P > LEN
+                    MOVE E-END TO ERR
+                ELSE
+                    MOVE E-STRING TO ERR
+                END-IF
                 EXIT PERFORM
         END-EVALUATE
         MOVE P TO S
-        PERFORM SCAN-STRING
-        IF P > LEN
-            MOVE E-END TO ERR
-            EXIT PERFORM
-        END-IF
+        MOVE T-TEXT(P:1) TO CH-X
+        PERFORM UNTIL STR-CLASSES(CH-N + 1:1) NOT = "."
+            ADD 1 TO P
+            MOVE T-TEXT(P:1) TO CH-X
+        END-PERFORM
     END-PERFORM.
 
-PARSE-ESCAPE.
+READ-ESCAPE.
     *> the escape whose backslash is at P, its character appended; P is left
     *> past it
     ADD 1 TO P
-    IF P > LEN
-        MOVE E-END TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    EVALUATE J-TEXT(P:1)
+    EVALUATE T-TEXT(P:1)
         WHEN '"'
-            MOVE '"' TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-QUOTE TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "\"
-            MOVE "\" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-BACKSLASH TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "/"
-            MOVE "/" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-SLASH TO NJ-BYTES(BYTE-POS:1)
         WHEN "b"
-            MOVE X"08" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-BS TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "f"
-            MOVE X"0C" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-FF TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "n"
-            MOVE X"0A" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-NL TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "r"
-            MOVE X"0D" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-CR TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "t"
-            MOVE X"09" TO NJ-BYTES(BYTE-POS:1)
+            MOVE CH-TAB TO NJ-BYTES(BYTE-POS:1)
             MOVE SPACE TO STR-PLAIN
         WHEN "u"
-            PERFORM PARSE-UNICODE
+            PERFORM READ-UNICODE
             IF ERR = ZERO
                 ADD 1 TO P
             END-IF
             EXIT PARAGRAPH
         WHEN OTHER
-            MOVE E-STRING TO ERR
+            IF P > LEN
+                MOVE E-END TO ERR
+            ELSE
+                MOVE E-STRING TO ERR
+            END-IF
             EXIT PARAGRAPH
     END-EVALUATE
     ADD 1 TO BYTE-POS
     ADD 1 TO P.
 
-PARSE-UNICODE.
+READ-UNICODE.
     *> \uXXXX at P (its u), as UTF-8; a high surrogate takes the low one that
     *> must follow it. A lone surrogate is refused. P is left at the last hex
-    *> digit read.
-    IF P > LAST-5
-        MOVE E-STRING TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    MOVE J-TEXT(P + 1:1) TO CH-X
+    *> digit read. (Past the text, the zero bytes are no hex digits.)
+    MOVE T-TEXT(P + 1:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO H3
-    MOVE J-TEXT(P + 2:1) TO CH-X
+    MOVE T-TEXT(P + 2:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO H2
-    MOVE J-TEXT(P + 3:1) TO CH-X
+    MOVE T-TEXT(P + 3:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO H1
-    MOVE J-TEXT(P + 4:1) TO CH-X
+    MOVE T-TEXT(P + 4:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO H0
     IF H3 < 0 OR H2 < 0 OR H1 < 0 OR H0 < 0
         MOVE E-STRING TO ERR
@@ -725,7 +800,7 @@ PARSE-UNICODE.
             MOVE E-STRING TO ERR                *> a low surrogate first
             EXIT PARAGRAPH
         END-IF
-        PERFORM PARSE-LOW-SURROGATE
+        PERFORM READ-LOW-SURROGATE
         EXIT PARAGRAPH
     END-IF
     EVALUATE TRUE
@@ -740,55 +815,51 @@ PARSE-UNICODE.
             END-IF
         WHEN H3 = 0 AND H2 < 8
             *> two: 110yyyyy 10zzzzzz
-            MOVE 192 TO BV
+            MOVE C192 TO BV
             ADD TIMES-4(H2 + 1) TO BV
             ADD SHR-2(H1 + 1) TO BV
             MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS:1)
-            MOVE 128 TO BV
+            MOVE C128 TO BV
             ADD TIMES-16(AND-3(H1 + 1) + 1) TO BV
             ADD H0 TO BV
             MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 1:1)
             ADD 2 TO BYTE-POS
         WHEN OTHER
             *> three: 1110xxxx 10yyyyyy 10zzzzzz
-            MOVE 224 TO BV
+            MOVE C224 TO BV
             ADD H3 TO BV
             MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS:1)
-            MOVE 128 TO BV
+            MOVE C128 TO BV
             ADD TIMES-4(H2 + 1) TO BV
             ADD SHR-2(H1 + 1) TO BV
             MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 1:1)
-            MOVE 128 TO BV
+            MOVE C128 TO BV
             ADD TIMES-16(AND-3(H1 + 1) + 1) TO BV
             ADD H0 TO BV
             MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 2:1)
             ADD 3 TO BYTE-POS
     END-EVALUATE.
 
-PARSE-LOW-SURROGATE.
+READ-LOW-SURROGATE.
     *> P is at the last hex digit of a high surrogate, D800 to DBFF: a \uDC00
     *> to \uDFFF must follow. The pair is a code point past FFFF, four bytes of
     *> UTF-8, made from the hex digits: the code point less 10000 is the high
     *> surrogate's 10 bits then the low one's, and U = those high 10 bits + 64
     *> (that is, + 10000 shifted) gives 11110uuu 10uuuuuu 10uullll 10llllll.
-    IF P > LAST-6
+    IF T-TEXT(P + 1:2) NOT = "\u"
         MOVE E-STRING TO ERR
         EXIT PARAGRAPH
     END-IF
-    IF J-TEXT(P + 1:2) NOT = "\u"
-        MOVE E-STRING TO ERR
-        EXIT PARAGRAPH
-    END-IF
-    MOVE J-TEXT(P + 3:1) TO CH-X
+    MOVE T-TEXT(P + 3:1) TO CH-X
     IF HEX-VAL(CH-N + 1) NOT = 13
         MOVE E-STRING TO ERR
         EXIT PARAGRAPH
     END-IF
-    MOVE J-TEXT(P + 4:1) TO CH-X
+    MOVE T-TEXT(P + 4:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO L2
-    MOVE J-TEXT(P + 5:1) TO CH-X
+    MOVE T-TEXT(P + 5:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO L1
-    MOVE J-TEXT(P + 6:1) TO CH-X
+    MOVE T-TEXT(P + 6:1) TO CH-X
     MOVE HEX-VAL(CH-N + 1) TO L0
     IF L2 < 12 OR L1 < 0 OR L0 < 0
         MOVE E-STRING TO ERR
@@ -805,19 +876,19 @@ PARSE-LOW-SURROGATE.
         ADD 1 TO U2
     END-IF
     SUBTRACT 12 FROM L2
-    MOVE 240 TO BV
+    MOVE C240 TO BV
     ADD U2 TO BV
     MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS:1)
-    MOVE 128 TO BV
+    MOVE C128 TO BV
     ADD TIMES-4(U1 + 1) TO BV
     ADD SHR-2(H0 + 1) TO BV
     MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 1:1)
-    MOVE 128 TO BV
+    MOVE C128 TO BV
     ADD TIMES-16(AND-3(H0 + 1) + 1) TO BV
     ADD TIMES-4(L2 + 1) TO BV
     ADD SHR-2(L1 + 1) TO BV
     MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 2:1)
-    MOVE 128 TO BV
+    MOVE C128 TO BV
     ADD TIMES-16(AND-3(L1 + 1) + 1) TO BV
     ADD L0 TO BV
     MOVE BYTE-CHAR(BV + 1) TO NJ-BYTES(BYTE-POS + 3:1)
@@ -829,46 +900,43 @@ PARSE-NUMBER.
     *> -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
     MOVE P TO NUM-AT
     MOVE "N" TO NEG IS-REAL
-    IF J-TEXT(P:1) = "-"
+    IF T-TEXT(P:1) = "-"
         MOVE "Y" TO NEG
         ADD 1 TO P
-        IF P > LEN
-            MOVE E-NUMBER TO ERR
-            EXIT PARAGRAPH
-        END-IF
     END-IF
     MOVE P TO INT-AT
-    IF J-TEXT(P:1) = "0"
+    IF T-TEXT(P:1) = "0"
         ADD 1 TO P
     ELSE
-        IF J-TEXT(P:1) < "1" OR J-TEXT(P:1) > "9"
+        IF T-TEXT(P:1) < "1" OR T-TEXT(P:1) > "9"
             MOVE E-NUMBER TO ERR
             EXIT PARAGRAPH
         END-IF
-        PERFORM SCAN-DIGITS
+        ADD 1 TO P
+        PERFORM UNTIL T-TEXT(P:1) < "0" OR T-TEXT(P:1) > "9"
+            ADD 1 TO P
+        END-PERFORM
     END-IF
     MOVE P TO INT-END FRAC-AT FRAC-END
-    IF P <= LEN
-        IF J-TEXT(P:1) = "."
+    IF T-TEXT(P:1) = "."
+        ADD 1 TO P
+        MOVE P TO FRAC-AT
+        PERFORM UNTIL T-TEXT(P:1) < "0" OR T-TEXT(P:1) > "9"
             ADD 1 TO P
-            MOVE P TO FRAC-AT
-            PERFORM SCAN-DIGITS
-            IF P = FRAC-AT
-                MOVE E-NUMBER TO ERR
-                EXIT PARAGRAPH
-            END-IF
-            MOVE P TO FRAC-END
-            MOVE "Y" TO IS-REAL
+        END-PERFORM
+        IF P = FRAC-AT
+            MOVE E-NUMBER TO ERR
+            EXIT PARAGRAPH
         END-IF
+        MOVE P TO FRAC-END
+        MOVE "Y" TO IS-REAL
     END-IF
     MOVE ZERO TO EXPV
-    IF P <= LEN
-        IF J-TEXT(P:1) = "e" OR J-TEXT(P:1) = "E"
-            MOVE "Y" TO IS-REAL
-            PERFORM PARSE-EXPONENT
-            IF ERR NOT = ZERO
-                EXIT PARAGRAPH
-            END-IF
+    IF T-TEXT(P:1) = "e" OR T-TEXT(P:1) = "E"
+        MOVE "Y" TO IS-REAL
+        PERFORM PARSE-EXPONENT
+        IF ERR NOT = ZERO
+            EXIT PARAGRAPH
         END-IF
     END-IF
     IF IS-REAL = "N"
@@ -877,31 +945,23 @@ PARSE-NUMBER.
         PERFORM MAKE-REAL
     END-IF.
 
-SCAN-DIGITS.
-    PERFORM UNTIL P > LEN
-        IF J-TEXT(P:1) < "0" OR J-TEXT(P:1) > "9"
-            EXIT PERFORM
-        END-IF
-        ADD 1 TO P
-    END-PERFORM.
-
 PARSE-EXPONENT.
     *> P is at the e: its sign and digits, into EXPV; past six digits it is
     *> out of any range a number is written in
     ADD 1 TO P
     MOVE "N" TO EXP-NEG
-    IF P <= LEN
-        IF J-TEXT(P:1) = "+"
+    IF T-TEXT(P:1) = "+"
+        ADD 1 TO P
+    ELSE
+        IF T-TEXT(P:1) = "-"
+            MOVE "Y" TO EXP-NEG
             ADD 1 TO P
-        ELSE
-            IF J-TEXT(P:1) = "-"
-                MOVE "Y" TO EXP-NEG
-                ADD 1 TO P
-            END-IF
         END-IF
     END-IF
     MOVE P TO EXP-AT
-    PERFORM SCAN-DIGITS
+    PERFORM UNTIL T-TEXT(P:1) < "0" OR T-TEXT(P:1) > "9"
+        ADD 1 TO P
+    END-PERFORM
     IF P = EXP-AT
         MOVE E-NUMBER TO ERR
         EXIT PARAGRAPH
@@ -909,7 +969,7 @@ PARSE-EXPONENT.
     MOVE P TO EXP-LAST
     SUBTRACT 1 FROM EXP-LAST
     PERFORM UNTIL EXP-AT >= EXP-LAST
-        IF J-TEXT(EXP-AT:1) NOT = "0"
+        IF T-TEXT(EXP-AT:1) NOT = "0"
             EXIT PERFORM
         END-IF
         ADD 1 TO EXP-AT
@@ -921,7 +981,7 @@ PARSE-EXPONENT.
         EXIT PARAGRAPH
     END-IF
     MOVE ALL "0" TO NUM9-TEXT
-    MOVE J-TEXT(EXP-AT:L) TO NUM9-TEXT(10 - L:L)
+    MOVE T-TEXT(EXP-AT:L) TO NUM9-TEXT(10 - L:L)
     MOVE ZERO TO EXPV
     ADD NUM9 TO EXPV
     IF EXP-NEG = "Y"
@@ -938,7 +998,7 @@ MAKE-INT.
     SET NJ-INT(N) TO TRUE
     IF L <= 9
         MOVE ALL "0" TO NUM9-TEXT
-        MOVE J-TEXT(INT-AT:L) TO NUM9-TEXT(10 - L:L)
+        MOVE T-TEXT(INT-AT:L) TO NUM9-TEXT(10 - L:L)
         MOVE ZERO TO A
         ADD NUM9 TO A
         IF NEG = "Y"
@@ -946,7 +1006,6 @@ MAKE-INT.
             SUBTRACT A FROM A2
             MOVE A2 TO A
         END-IF
-        MOVE ZERO TO NJ-INT-VALUE(N)
         ADD A TO NJ-INT-VALUE(N)
         EXIT PARAGRAPH
     END-IF
@@ -957,11 +1016,11 @@ MAKE-INT.
         ELSE
             MOVE "+" TO NUM18S-SIGN
         END-IF
-        MOVE J-TEXT(INT-AT:L) TO NUM18S-DIGITS(19 - L:L)
+        MOVE T-TEXT(INT-AT:L) TO NUM18S-DIGITS(19 - L:L)
         MOVE NUM18S TO NJ-INT-VALUE(N)
         EXIT PARAGRAPH
     END-IF
-    PERFORM FALLBACK-REAL.
+    PERFORM WIDE-NUMBER.
 
 MAKE-REAL.
     *> the significant digits - the integer part's, unless it is the 0 alone,
@@ -971,35 +1030,36 @@ MAKE-REAL.
     MOVE INT-END TO LI
     SUBTRACT INT-AT FROM LI
     MOVE FRAC-AT TO MS
-    IF LI = 1 AND J-TEXT(INT-AT:1) = "0"
-        MOVE ZERO TO LI
-        PERFORM UNTIL MS >= FRAC-END
-            IF J-TEXT(MS:1) NOT = "0"
-                EXIT PERFORM
-            END-IF
-            ADD 1 TO MS
-        END-PERFORM
+    IF LI = 1
+        IF T-TEXT(INT-AT:1) = "0"
+            MOVE ZERO TO LI
+            PERFORM UNTIL MS >= FRAC-END
+                IF T-TEXT(MS:1) NOT = "0"
+                    EXIT PERFORM
+                END-IF
+                ADD 1 TO MS
+            END-PERFORM
+        END-IF
     END-IF
     MOVE FRAC-END TO LF
     SUBTRACT MS FROM LF
     MOVE LI TO SIG
     ADD LF TO SIG
+    IF SIG = 0
+        EXIT PARAGRAPH                          *> zero: mantissa 0, power 0
+    END-IF
     MOVE FRAC-END TO FRAC-DIGITS
     SUBTRACT FRAC-AT FROM FRAC-DIGITS
     MOVE EXPV TO POW
     SUBTRACT FRAC-DIGITS FROM POW
-    IF SIG = 0
-        MOVE ZERO TO NJ-INT-VALUE(N) NJ-LEN(N)
-        EXIT PARAGRAPH
-    END-IF
     MOVE POW TO NJ-LEN(N)
     IF SIG <= 9
         MOVE ALL "0" TO NUM9-TEXT
         IF LI > 0
-            MOVE J-TEXT(INT-AT:LI) TO NUM9-TEXT(10 - SIG:LI)
+            MOVE T-TEXT(INT-AT:LI) TO NUM9-TEXT(10 - SIG:LI)
         END-IF
         IF LF > 0
-            MOVE J-TEXT(MS:LF) TO NUM9-TEXT(10 - LF:LF)
+            MOVE T-TEXT(MS:LF) TO NUM9-TEXT(10 - LF:LF)
         END-IF
         MOVE ZERO TO A
         ADD NUM9 TO A
@@ -1008,7 +1068,6 @@ MAKE-REAL.
             SUBTRACT A FROM A2
             MOVE A2 TO A
         END-IF
-        MOVE ZERO TO NJ-INT-VALUE(N)
         ADD A TO NJ-INT-VALUE(N)
         EXIT PARAGRAPH
     END-IF
@@ -1020,39 +1079,87 @@ MAKE-REAL.
             MOVE "+" TO NUM18S-SIGN
         END-IF
         IF LI > 0
-            MOVE J-TEXT(INT-AT:LI) TO NUM18S-DIGITS(19 - SIG:LI)
+            MOVE T-TEXT(INT-AT:LI) TO NUM18S-DIGITS(19 - SIG:LI)
         END-IF
         IF LF > 0
-            MOVE J-TEXT(MS:LF) TO NUM18S-DIGITS(19 - LF:LF)
+            MOVE T-TEXT(MS:LF) TO NUM18S-DIGITS(19 - LF:LF)
         END-IF
         MOVE NUM18S TO NJ-INT-VALUE(N)
         EXIT PARAGRAPH
     END-IF
-    PERFORM FALLBACK-REAL.
+    PERFORM WIDE-NUMBER.
 
-FALLBACK-REAL.
-    *> More significant digits than 18: the C library reads the number as a
-    *> double, and its 17 significant digits - enough to give that double
-    *> back - become the mantissa. A number too large for a double is refused.
-    SET NJ-REAL(N) TO TRUE
+WIDE-NUMBER.
+    *> more significant digits than 18: nec-json-wide, a program of its own
     MOVE P TO L
     SUBTRACT NUM-AT FROM L
-    IF L > 512
+    CALL "nec-json-wide" USING T-TEXT(NUM-AT:L) L WIDE-MANTISSA WIDE-POWER WIDE-STATUS
+    IF WIDE-STATUS NOT = ZERO
         MOVE E-NUMBER TO ERR
         EXIT PARAGRAPH
     END-IF
-    MOVE J-TEXT(NUM-AT:L) TO FB-TEXT(1:L)
-    MOVE LOW-VALUE TO FB-TEXT(L + 1:1)
+    SET NJ-REAL(N) TO TRUE
+    MOVE WIDE-MANTISSA TO NJ-INT-VALUE(N)
+    MOVE WIDE-POWER TO NJ-LEN(N).
+
+END PROGRAM nec-json-parse.
+
+*> ---------------------------------------------------------------------------
+*> nec-json-wide: a number of more significant digits than 18, TEXT(1:LEN),
+*> as a mantissa and a power of ten. The C library reads it as a double, and
+*> that double's 17 significant digits - enough to give it back - become the
+*> mantissa. STATUS is 3 for what a double cannot hold (an inf), else 0. Rare:
+*> it may use what the readers stay away from.
+*> ---------------------------------------------------------------------------
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-json-wide.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 CALL-RESULT         USAGE POINTER.
+01 CALL-RESULT-PARTS REDEFINES CALL-RESULT.
+   05 RESULT           BINARY-LONG.
+   05 FILLER           BINARY-LONG.
+01 FB-TEXT             PIC X(520).
+01 FB-OUT              PIC X(48).
+01 FB-FORMAT-IN        PIC X(4) VALUE Z"%lf".
+01 FB-FORMAT-OUT       PIC X(6) VALUE Z"%.17g".
+01 FB-DOUBLE           USAGE COMP-2.
+01 FB-I                BINARY-LONG.
+01 FB-INT-AT           BINARY-LONG.
+01 FB-INT-LEN          BINARY-LONG.
+01 FB-FRAC-AT          BINARY-LONG.
+01 FB-FRAC-LEN         BINARY-LONG.
+01 FB-DIGITS           BINARY-LONG.
+01 EXPV                BINARY-LONG.
+01 EXP-NEG             PIC X.
+01 NUM18S-TEXT.
+   05 NUM18S-SIGN      PIC X.
+   05 NUM18S-DIGITS    PIC X(18).
+01 NUM18S REDEFINES NUM18S-TEXT PIC S9(18) SIGN LEADING SEPARATE.
+LINKAGE SECTION.
+01 J-TEXT              PIC X(520).
+01 J-LEN               BINARY-LONG.
+01 J-MANTISSA          BINARY-DOUBLE.
+01 J-POWER             BINARY-LONG.
+01 J-STATUS            BINARY-LONG.
+PROCEDURE DIVISION USING J-TEXT J-LEN J-MANTISSA J-POWER J-STATUS.
+WIDE-MAIN.
+    MOVE 3 TO J-STATUS
+    MOVE ZERO TO J-MANTISSA J-POWER
+    IF J-LEN > 512 OR J-LEN < 1
+        GOBACK
+    END-IF
+    MOVE J-TEXT(1:J-LEN) TO FB-TEXT(1:J-LEN)
+    MOVE LOW-VALUE TO FB-TEXT(J-LEN + 1:1)
     CALL "sscanf" USING BY REFERENCE FB-TEXT BY REFERENCE FB-FORMAT-IN
         BY REFERENCE FB-DOUBLE RETURNING CALL-RESULT
     IF RESULT NOT = 1
-        MOVE E-NUMBER TO ERR
-        EXIT PARAGRAPH
+        GOBACK
     END-IF
     MOVE SPACES TO FB-OUT
     CALL "snprintf" USING BY REFERENCE FB-OUT BY VALUE 40 BY REFERENCE FB-FORMAT-OUT
         BY VALUE FB-DOUBLE RETURNING CALL-RESULT
-    *> [-]d[.ddd][e[+-]dd], at most 17 significant digits; inf or nan is refused
+    *> [-]d[.ddd][e[+-]dd], at most 17 significant digits; inf or nan refused
     MOVE 1 TO FB-I
     MOVE "+" TO NUM18S-SIGN
     IF FB-OUT(1:1) = "-"
@@ -1060,15 +1167,14 @@ FALLBACK-REAL.
         ADD 1 TO FB-I
     END-IF
     IF FB-OUT(FB-I:1) < "0" OR FB-OUT(FB-I:1) > "9"
-        MOVE E-NUMBER TO ERR
-        EXIT PARAGRAPH
+        GOBACK
     END-IF
     MOVE FB-I TO FB-INT-AT
     PERFORM UNTIL FB-OUT(FB-I:1) < "0" OR FB-OUT(FB-I:1) > "9"
         ADD 1 TO FB-I
     END-PERFORM
     COMPUTE FB-INT-LEN = FB-I - FB-INT-AT
-    MOVE ZERO TO FB-FRAC-LEN FRAC-DIGITS
+    MOVE ZERO TO FB-FRAC-LEN FB-DIGITS
     MOVE FB-I TO FB-FRAC-AT
     IF FB-OUT(FB-I:1) = "."
         ADD 1 TO FB-I
@@ -1077,7 +1183,7 @@ FALLBACK-REAL.
             ADD 1 TO FB-I
         END-PERFORM
         COMPUTE FB-FRAC-LEN = FB-I - FB-FRAC-AT
-        MOVE FB-FRAC-LEN TO FRAC-DIGITS
+        MOVE FB-FRAC-LEN TO FB-DIGITS
     END-IF
     MOVE ZERO TO EXPV
     IF FB-OUT(FB-I:1) = "e"
@@ -1114,29 +1220,35 @@ FALLBACK-REAL.
     IF FB-FRAC-LEN > 0
         MOVE FB-OUT(FB-FRAC-AT:FB-FRAC-LEN) TO NUM18S-DIGITS(19 - FB-FRAC-LEN:FB-FRAC-LEN)
     END-IF
-    MOVE NUM18S TO NJ-INT-VALUE(N)
-    COMPUTE NJ-LEN(N) = EXPV - FRAC-DIGITS
-    IF NJ-INT-VALUE(N) = ZERO
-        MOVE ZERO TO NJ-LEN(N)
-    END-IF.
-
-END PROGRAM nec-json-parse.
+    MOVE NUM18S TO J-MANTISSA
+    IF J-MANTISSA NOT = ZERO
+        COMPUTE J-POWER = EXPV - FB-DIGITS
+    END-IF
+    MOVE ZERO TO J-STATUS
+    GOBACK.
+END PROGRAM nec-json-wide.
 
 *> ---------------------------------------------------------------------------
 *> nec-json-write: NODE of DOC, and all under it, as compact JSON text added
 *> to SINK. A node number that is not one of DOC's writes null.
 *>
-*> Depth first, with a stack of the containers being written in DOC's work
-*> space. A string parse or a builder found nothing to escape in (NJ-STR-PLAIN,
-*> NJ-KEY-PLAIN) goes out in one move; any other is escaped byte by byte. A
-*> number's digits come without dividing: an integer that fits 32 bits from a
-*> cascade of comparisons, four digits at a time from a table at the end; a
-*> wider one through a signed decimal field.
+*> Depth first: a stack of the containers being written, in DOC's work space,
+*> and for the innermost one a loop over its children that writes a scalar
+*> where it stands and goes into a container. The sink keeps 64 KiB free
+*> beyond what is written - one comparison a node - and a key or a string of
+*> more than 4 KiB makes room for itself. A string that parse or a builder
+*> found nothing to escape in (NJ-STR-PLAIN, NJ-KEY-PLAIN) goes out in one
+*> move; any other is escaped byte by byte. A number's digits come without
+*> dividing: an integer that fits 32 bits from a cascade of comparisons, four
+*> digits at a time from a table at the end; a wider one through a signed
+*> decimal field.
 *> ---------------------------------------------------------------------------
 IDENTIFICATION DIVISION.
 PROGRAM-ID. nec-json-write.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
+78 LONG-STRING         VALUE 4096.
+01 MARGIN              BINARY-LONG VALUE 65536.
 01 ONE                 BINARY-LONG VALUE 1.
 01 TWO                 BINARY-LONG VALUE 2.
 01 THREE               BINARY-LONG VALUE 3.
@@ -1145,20 +1257,24 @@ WORKING-STORAGE SECTION.
 01 SIX                 BINARY-LONG VALUE 6.
 01 SEVEN               BINARY-LONG VALUE 7.
 01 EIGHT               BINARY-LONG VALUE 8.
-01 NINE                BINARY-LONG VALUE 9.
-01 FORTY-EIGHT         BINARY-LONG VALUE 48.
+01 TWENTY              BINARY-LONG VALUE 20.
+01 ZERO-LONG           BINARY-LONG VALUE 0.
 01 NEW-PTR             USAGE POINTER.
 01 NEW-SIZE            BINARY-DOUBLE.
+01 NEW-CAP             BINARY-LONG.
 01 NEED                BINARY-LONG.
 01 NEED-6              BINARY-LONG.
 01 WANT                BINARY-LONG.
+01 ROOM-END            BINARY-LONG.         *> past this many bytes, less than MARGIN is free
 01 W                   BINARY-LONG.         *> bytes in the sink
 01 N                   BINARY-LONG.         *> the node being written
-01 C                   BINARY-LONG.
-01 I                   BINARY-LONG.
+01 C                   BINARY-LONG.         *> the container whose children are
+01 C-TYPE              PIC X.
+01 C-LEN               BINARY-LONG.
+01 I                   BINARY-LONG.         *> its children written, this one counted
+01 SLOT                BINARY-LONG.         *> the next child's slot
 01 SP                  BINARY-LONG.         *> containers open
 01 STACK-NEED          BINARY-LONG.
-01 ZERO-LONG           BINARY-LONG VALUE 0.
 01 S-AT                BINARY-LONG.         *> a string to write: where and how long
 01 S-LEN               BINARY-LONG.
 01 S-PLAIN             PIC X.
@@ -1179,6 +1295,28 @@ WORKING-STORAGE SECTION.
 01 ESC-SIZES.
    05 ESC-SIZE         BINARY-LONG OCCURS 256.
 01 HEX-DIGITS          PIC X(16) VALUE "0123456789abcdef".
+*> what is written, as fields: a literal moved into a reference-modified item
+*> goes through libcob (cob_move), a field of the same size is copied
+01 CH-QUOTE            PIC X VALUE '"'.
+01 CH-COMMA            PIC X VALUE ",".
+01 CH-COLON            PIC X VALUE ":".
+01 CH-LBRACE           PIC X VALUE "{".
+01 CH-RBRACE           PIC X VALUE "}".
+01 CH-LBRACKET         PIC X VALUE "[".
+01 CH-RBRACKET         PIC X VALUE "]".
+01 CH-MINUS            PIC X VALUE "-".
+01 CH-DOT              PIC X VALUE ".".
+01 CH-ZERO             PIC X VALUE "0".
+01 CH-E                PIC X VALUE "e".
+01 QUOTE-COLON         PIC X(2) VALUE '":'.
+01 LIT-TRUE            PIC X(4) VALUE "true".
+01 LIT-FALSE           PIC X(5) VALUE "false".
+01 LIT-NULL            PIC X(4) VALUE "null".
+01 LIT-EMPTY-OBJECT    PIC X(2) VALUE "{}".
+01 LIT-EMPTY-ARRAY     PIC X(2) VALUE "[]".
+01 LIT-ZERO-REAL       PIC X(3) VALUE "0.0".
+01 LIT-POINT-ZERO      PIC X(2) VALUE ".0".
+01 LIT-ZERO-POINT      PIC X(2) VALUE "0.".
 
 *> numbers
 01 IV                  BINARY-DOUBLE.
@@ -1190,8 +1328,6 @@ WORKING-STORAGE SECTION.
 01 NEG                 PIC X.
 01 DIGBUF              PIC X(24).
 01 ND                  BINARY-LONG.
-01 XBUF                PIC X(24).          *> a real's exponent's digits
-01 XND                 BINARY-LONG.
 01 X                   BINARY-LONG.
 01 POW                 BINARY-LONG.
 01 PP                  BINARY-LONG.
@@ -1260,6 +1396,8 @@ WORKING-STORAGE SECTION.
 01 D2                  BINARY-LONG.
 01 D3                  BINARY-LONG.
 01 D4                  BINARY-LONG.
+01 HI                  BINARY-LONG.
+01 LO                  BINARY-LONG.
 01 DIGIT-CHARS         PIC X(10) VALUE "0123456789".
 
 LINKAGE SECTION.
@@ -1283,55 +1421,24 @@ WRITE-MAIN.
     SET ADDRESS OF NJ-NODES TO NJ-NODES-PTR
     SET ADDRESS OF NJ-SLOTS TO NJ-SLOTS-PTR
     SET ADDRESS OF NJ-BYTES TO NJ-BYTES-PTR
+    SET ADDRESS OF J-FRAMES TO NJ-STACK-PTR
     SET ADDRESS OF J-OUT TO NS-PTR
     MOVE NS-LEN TO W
+    MOVE ZERO TO NEED
+    MOVE NS-CAP TO ROOM-END
+    SUBTRACT MARGIN FROM ROOM-END
+    IF W > ROOM-END
+        PERFORM GROW-SINK
+    END-IF
     MOVE J-NODE TO N
     IF N < 1 OR N > NJ-NODE-COUNT
-        MOVE 8 TO NEED
-        PERFORM ROOM
-        MOVE "null" TO J-OUT(W + 1:4)
+        MOVE LIT-NULL TO J-OUT(W + 1:4)
         ADD 4 TO W
         MOVE W TO NS-LEN
         GOBACK
     END-IF
     MOVE ZERO TO SP
-    SET ADDRESS OF J-FRAMES TO NJ-STACK-PTR
-    PERFORM NODE-NEED
-    PERFORM ROOM
-    PERFORM WRITE-VALUE
-    PERFORM UNTIL SP = 0
-        MOVE JF-NODE(SP) TO C
-        MOVE JF-NEXT(SP) TO I
-        IF I >= NJ-LEN(C)
-            MOVE TWO TO NEED
-            PERFORM ROOM
-            IF NJ-OBJECT(C)
-                MOVE "}" TO J-OUT(W + 1:1)
-            ELSE
-                MOVE "]" TO J-OUT(W + 1:1)
-            END-IF
-            ADD 1 TO W
-            SUBTRACT 1 FROM SP
-        ELSE
-            ADD 1 TO JF-NEXT(SP)
-            MOVE NJ-SLOT(NJ-AT(C) + I) TO N
-            PERFORM NODE-NEED
-            PERFORM ROOM
-            IF I > 0
-                MOVE "," TO J-OUT(W + 1:1)
-                ADD 1 TO W
-            END-IF
-            IF NJ-OBJECT(C)
-                MOVE NJ-KEY-AT(N) TO S-AT
-                MOVE NJ-KEY-LEN(N) TO S-LEN
-                MOVE NJ-KEY-PLAIN(N) TO S-PLAIN
-                PERFORM WRITE-STRING
-                MOVE ":" TO J-OUT(W + 1:1)
-                ADD 1 TO W
-            END-IF
-            PERFORM WRITE-VALUE
-        END-IF
-    END-PERFORM
+    PERFORM WRITE-ROOT THRU WRITE-EXIT
     MOVE W TO NS-LEN
     GOBACK.
 
@@ -1355,119 +1462,200 @@ SET-UP.
         MOVE SPACES TO ESC-TEXT(I)
         MOVE ZERO TO ESC-SIZE(I)
     END-PERFORM
+    MOVE ZERO TO HI LO
     PERFORM VARYING I FROM 1 BY 1 UNTIL I > 32
         MOVE "\u00" TO ESC-TEXT(I)(1:4)
-        COMPUTE D1 = (I - 1) / 16 + 1
-        COMPUTE D2 = FUNCTION MOD(I - 1, 16) + 1
-        MOVE HEX-DIGITS(D1:1) TO ESC-TEXT(I)(5:1)
-        MOVE HEX-DIGITS(D2:1) TO ESC-TEXT(I)(6:1)
-        MOVE 6 TO ESC-SIZE(I)
+        MOVE HEX-DIGITS(HI + 1:1) TO ESC-TEXT(I)(5:1)
+        MOVE HEX-DIGITS(LO + 1:1) TO ESC-TEXT(I)(6:1)
+        MOVE SIX TO ESC-SIZE(I)
+        ADD 1 TO LO
+        IF LO = 16
+            MOVE ZERO TO LO
+            ADD 1 TO HI
+        END-IF
     END-PERFORM
     MOVE "\b" TO ESC-TEXT(9)
-    MOVE 2 TO ESC-SIZE(9)
+    MOVE TWO TO ESC-SIZE(9)
     MOVE "\t" TO ESC-TEXT(10)
-    MOVE 2 TO ESC-SIZE(10)
+    MOVE TWO TO ESC-SIZE(10)
     MOVE "\n" TO ESC-TEXT(11)
-    MOVE 2 TO ESC-SIZE(11)
+    MOVE TWO TO ESC-SIZE(11)
     MOVE "\f" TO ESC-TEXT(13)
-    MOVE 2 TO ESC-SIZE(13)
+    MOVE TWO TO ESC-SIZE(13)
     MOVE "\r" TO ESC-TEXT(14)
-    MOVE 2 TO ESC-SIZE(14)
+    MOVE TWO TO ESC-SIZE(14)
     MOVE '\"' TO ESC-TEXT(35)
-    MOVE 2 TO ESC-SIZE(35)
+    MOVE TWO TO ESC-SIZE(35)
     MOVE "\\" TO ESC-TEXT(93)
-    MOVE 2 TO ESC-SIZE(93)
+    MOVE TWO TO ESC-SIZE(93)
     MOVE "Y" TO SET-UP-DONE.
 
-ROOM.
-    *> room in the sink for NEED more bytes
-    MOVE W TO WANT
-    ADD NEED TO WANT
-    IF WANT > NS-CAP
-        PERFORM GROW-SINK
-    END-IF.
-
 GROW-SINK.
-    MOVE NS-CAP TO NEED
-    ADD NS-CAP TO NEED
-    IF NEED < WANT
-        MOVE WANT TO NEED
-    END-IF
-    IF NEED < 4096
-        MOVE 4096 TO NEED
+    *> twice the room, or enough for W, NEED and twice MARGIN
+    MOVE NS-CAP TO NEW-CAP
+    ADD NS-CAP TO NEW-CAP
+    MOVE W TO WANT
+    ADD MARGIN TO WANT
+    ADD MARGIN TO WANT
+    ADD NEED TO WANT
+    IF NEW-CAP < WANT
+        MOVE WANT TO NEW-CAP
     END-IF
     MOVE ZERO TO NEW-SIZE
-    ADD NEED TO NEW-SIZE
+    ADD NEW-CAP TO NEW-SIZE
     CALL "realloc" USING BY VALUE NS-PTR BY VALUE NEW-SIZE RETURNING NEW-PTR
     IF NEW-PTR = NULL
         DISPLAY "nec-json-write: out of memory" UPON SYSERR
         STOP RUN
     END-IF
     SET NS-PTR TO NEW-PTR
-    MOVE NEED TO NS-CAP
-    SET ADDRESS OF J-OUT TO NS-PTR.
+    MOVE NEW-CAP TO NS-CAP
+    SET ADDRESS OF J-OUT TO NS-PTR
+    MOVE NS-CAP TO ROOM-END
+    SUBTRACT MARGIN FROM ROOM-END
+    MOVE ZERO TO NEED.
 
-NODE-NEED.
-    *> the most node N can take, its key and a comma before it included: six
-    *> bytes for each byte of key or string (\u00XX), and room for the rest
-    MOVE FORTY-EIGHT TO NEED
-    IF NJ-STRING(N)
-        MOVE NJ-LEN(N) TO NEED-6
-        ADD NEED-6 TO NEED-6
-        ADD NJ-LEN(N) TO NEED-6
-        ADD NEED-6 TO NEED-6
-        ADD NEED-6 TO NEED
-    END-IF
-    MOVE NJ-KEY-LEN(N) TO NEED-6
-    ADD NEED-6 TO NEED-6
-    ADD NJ-KEY-LEN(N) TO NEED-6
-    ADD NEED-6 TO NEED-6
-    ADD NEED-6 TO NEED.
+*> ── The writer: a state machine ───────────────────────────────────────────
 
-WRITE-VALUE.
-    *> node N, room made by the caller: a scalar whole, a container its
-    *> opening bracket (and a frame for its children, or its closing bracket
-    *> when it has none)
-    EVALUATE NJ-TYPE(N)
-        WHEN "s"
-            MOVE NJ-AT(N) TO S-AT
-            MOVE NJ-LEN(N) TO S-LEN
-            MOVE NJ-STR-PLAIN(N) TO S-PLAIN
-            PERFORM WRITE-STRING
-        WHEN "i"
-            PERFORM WRITE-INT
-        WHEN "o"
-            MOVE "{" TO J-OUT(W + 1:1)
-            ADD 1 TO W
-            IF NJ-LEN(N) = 0
-                MOVE "}" TO J-OUT(W + 1:1)
-                ADD 1 TO W
+WRITE-ROOT.
+    *> the node asked for: a container is opened, anything else written whole
+    IF NJ-OBJECT(N) OR NJ-ARRAY(N)
+        IF NJ-LEN(N) > 0
+            IF NJ-OBJECT(N)
+                MOVE CH-LBRACE TO J-OUT(W + 1:1)
             ELSE
+                MOVE CH-LBRACKET TO J-OUT(W + 1:1)
+            END-IF
+            ADD 1 TO W
+            PERFORM PUSH-FRAME
+            GO TO NEXT-FRAME
+        END-IF
+    END-IF
+    PERFORM SCALAR-OUT
+    GO TO WRITE-EXIT.
+
+NEXT-FRAME.
+    *> back to the innermost container open, where it was left
+    IF SP = 0
+        GO TO WRITE-EXIT
+    END-IF
+    MOVE JF-NODE(SP) TO C
+    MOVE JF-NEXT(SP) TO I
+    MOVE NJ-LEN(C) TO C-LEN
+    MOVE NJ-AT(C) TO SLOT
+    ADD I TO SLOT
+    MOVE NJ-TYPE(C) TO C-TYPE.
+
+NEXT-CHILD.
+    IF I >= C-LEN
+        IF C-TYPE = "o"
+            MOVE CH-RBRACE TO J-OUT(W + 1:1)
+        ELSE
+            MOVE CH-RBRACKET TO J-OUT(W + 1:1)
+        END-IF
+        ADD 1 TO W
+        SUBTRACT 1 FROM SP
+        GO TO NEXT-FRAME
+    END-IF
+    MOVE NJ-SLOT(SLOT) TO N
+    ADD 1 TO SLOT
+    ADD 1 TO I
+    IF W > ROOM-END
+        PERFORM GROW-SINK
+    END-IF
+    IF I > 1
+        MOVE CH-COMMA TO J-OUT(W + 1:1)
+        ADD 1 TO W
+    END-IF
+    IF C-TYPE = "o"
+        MOVE NJ-KEY-LEN(N) TO S-LEN
+        IF NJ-KEY-PLAIN(N) = "P" AND S-LEN <= 32
+            *> a short key: 32 bytes moved, the ones past it overwritten next
+            MOVE CH-QUOTE TO J-OUT(W + 1:1)
+            IF S-LEN > 0
+                MOVE NJ-BYTES(NJ-KEY-AT(N):32) TO J-OUT(W + 2:32)
+                ADD S-LEN TO W
+            END-IF
+            MOVE QUOTE-COLON TO J-OUT(W + 2:2)
+            ADD 3 TO W
+        ELSE
+            MOVE NJ-KEY-AT(N) TO S-AT
+            MOVE NJ-KEY-PLAIN(N) TO S-PLAIN
+            PERFORM WRITE-STRING
+            MOVE CH-COLON TO J-OUT(W + 1:1)
+            ADD 1 TO W
+        END-IF
+    END-IF
+    EVALUATE NJ-TYPE(N)
+        WHEN "i"
+            MOVE NJ-INT-VALUE(N) TO IV
+            IF IV-HI = 0 AND IV-LO >= 0 AND IV-LO < 10000
+                *> below 10000, the usual: straight from the table
+                MOVE IV-LO TO A
+                EVALUATE TRUE
+                    WHEN A < 10
+                        MOVE QUAD(A + 1)(4:1) TO J-OUT(W + 1:1)
+                        ADD 1 TO W
+                    WHEN A < 100
+                        MOVE QUAD(A + 1)(3:2) TO J-OUT(W + 1:2)
+                        ADD 2 TO W
+                    WHEN A < 1000
+                        MOVE QUAD(A + 1)(2:3) TO J-OUT(W + 1:3)
+                        ADD 3 TO W
+                    WHEN OTHER
+                        MOVE QUAD(A + 1) TO J-OUT(W + 1:4)
+                        ADD 4 TO W
+                END-EVALUATE
+            ELSE
+                PERFORM WRITE-INT
+            END-IF
+        WHEN "s"
+            MOVE NJ-LEN(N) TO S-LEN
+            IF NJ-STR-PLAIN(N) = "P" AND S-LEN <= 32
+                MOVE CH-QUOTE TO J-OUT(W + 1:1)
+                IF S-LEN > 0
+                    MOVE NJ-BYTES(NJ-AT(N):32) TO J-OUT(W + 2:32)
+                    ADD S-LEN TO W
+                END-IF
+                MOVE CH-QUOTE TO J-OUT(W + 2:1)
+                ADD 2 TO W
+            ELSE
+                MOVE NJ-AT(N) TO S-AT
+                MOVE NJ-STR-PLAIN(N) TO S-PLAIN
+                PERFORM WRITE-STRING
+            END-IF
+        WHEN "o"
+            IF NJ-LEN(N) = 0
+                MOVE LIT-EMPTY-OBJECT TO J-OUT(W + 1:2)
+                ADD 2 TO W
+            ELSE
+                MOVE CH-LBRACE TO J-OUT(W + 1:1)
+                ADD 1 TO W
+                MOVE I TO JF-NEXT(SP)
                 PERFORM PUSH-FRAME
+                GO TO NEXT-FRAME
             END-IF
         WHEN "a"
-            MOVE "[" TO J-OUT(W + 1:1)
-            ADD 1 TO W
             IF NJ-LEN(N) = 0
-                MOVE "]" TO J-OUT(W + 1:1)
-                ADD 1 TO W
+                MOVE LIT-EMPTY-ARRAY TO J-OUT(W + 1:2)
+                ADD 2 TO W
             ELSE
+                MOVE CH-LBRACKET TO J-OUT(W + 1:1)
+                ADD 1 TO W
+                MOVE I TO JF-NEXT(SP)
                 PERFORM PUSH-FRAME
+                GO TO NEXT-FRAME
             END-IF
-        WHEN "r"
-            PERFORM WRITE-REAL
-        WHEN "t"
-            MOVE "true" TO J-OUT(W + 1:4)
-            ADD 4 TO W
-        WHEN "f"
-            MOVE "false" TO J-OUT(W + 1:5)
-            ADD 5 TO W
         WHEN OTHER
-            MOVE "null" TO J-OUT(W + 1:4)
-            ADD 4 TO W
-    END-EVALUATE.
+            PERFORM SCALAR-OUT
+    END-EVALUATE
+    GO TO NEXT-CHILD.
+
+WRITE-EXIT.
+    EXIT.
 
 PUSH-FRAME.
+    *> node N, a container with children, the innermost open
     ADD 1 TO SP
     MOVE SP TO STACK-NEED
     ADD SP TO STACK-NEED
@@ -1484,9 +1672,51 @@ PUSH-FRAME.
     MOVE N TO JF-NODE(SP)
     MOVE ZERO TO JF-NEXT(SP).
 
+SCALAR-OUT.
+    *> node N, not a container with children
+    EVALUATE NJ-TYPE(N)
+        WHEN "i"
+            PERFORM WRITE-INT
+        WHEN "s"
+            MOVE NJ-AT(N) TO S-AT
+            MOVE NJ-LEN(N) TO S-LEN
+            MOVE NJ-STR-PLAIN(N) TO S-PLAIN
+            PERFORM WRITE-STRING
+        WHEN "r"
+            PERFORM WRITE-REAL
+        WHEN "t"
+            MOVE LIT-TRUE TO J-OUT(W + 1:4)
+            ADD 4 TO W
+        WHEN "f"
+            MOVE LIT-FALSE TO J-OUT(W + 1:5)
+            ADD 5 TO W
+        WHEN "o"
+            MOVE LIT-EMPTY-OBJECT TO J-OUT(W + 1:2)
+            ADD 2 TO W
+        WHEN "a"
+            MOVE LIT-EMPTY-ARRAY TO J-OUT(W + 1:2)
+            ADD 2 TO W
+        WHEN OTHER
+            MOVE LIT-NULL TO J-OUT(W + 1:4)
+            ADD 4 TO W
+    END-EVALUATE.
+
 WRITE-STRING.
-    *> S-LEN bytes at S-AT, quoted; room is made by the caller
-    MOVE '"' TO J-OUT(W + 1:1)
+    *> S-LEN bytes at S-AT, quoted; a long one makes room for itself first
+    IF S-LEN > LONG-STRING
+        MOVE S-LEN TO NEED-6
+        ADD NEED-6 TO NEED-6
+        ADD S-LEN TO NEED-6
+        ADD NEED-6 TO NEED-6
+        MOVE W TO WANT
+        ADD NEED-6 TO WANT
+        ADD MARGIN TO WANT
+        IF WANT > NS-CAP
+            MOVE NEED-6 TO NEED
+            PERFORM GROW-SINK
+        END-IF
+    END-IF
+    MOVE CH-QUOTE TO J-OUT(W + 1:1)
     ADD 1 TO W
     IF S-PLAIN = "P"
         IF S-LEN > 0
@@ -1496,7 +1726,7 @@ WRITE-STRING.
     ELSE
         PERFORM WRITE-ESCAPED
     END-IF
-    MOVE '"' TO J-OUT(W + 1:1)
+    MOVE CH-QUOTE TO J-OUT(W + 1:1)
     ADD 1 TO W.
 
 WRITE-ESCAPED.
@@ -1532,10 +1762,10 @@ WRITE-INT.
     MOVE NJ-INT-VALUE(N) TO IV
     PERFORM DIGITS-OF-IV
     IF NEG = "Y"
-        MOVE "-" TO J-OUT(W + 1:1)
+        MOVE CH-MINUS TO J-OUT(W + 1:1)
         ADD 1 TO W
     END-IF
-    MOVE DIGBUF(1:ND) TO J-OUT(W + 1:ND)
+    MOVE DIGBUF TO J-OUT(W + 1:24)
     ADD ND TO W.
 
 WRITE-REAL.
@@ -1544,13 +1774,13 @@ WRITE-REAL.
     *> e, so that it reads back as a real
     MOVE NJ-INT-VALUE(N) TO IV
     IF IV = ZERO
-        MOVE "0.0" TO J-OUT(W + 1:3)
+        MOVE LIT-ZERO-REAL TO J-OUT(W + 1:3)
         ADD 3 TO W
         EXIT PARAGRAPH
     END-IF
     PERFORM DIGITS-OF-IV
     IF NEG = "Y"
-        MOVE "-" TO J-OUT(W + 1:1)
+        MOVE CH-MINUS TO J-OUT(W + 1:1)
         ADD 1 TO W
     END-IF
     MOVE NJ-LEN(N) TO POW
@@ -1559,7 +1789,7 @@ WRITE-REAL.
     ADD POW TO X
     IF X < -5 OR X > 16
         MOVE DIGBUF(1:1) TO J-OUT(W + 1:1)
-        MOVE "." TO J-OUT(W + 2:1)
+        MOVE CH-DOT TO J-OUT(W + 2:1)
         ADD 2 TO W
         IF ND > 1
             MOVE ND TO RL
@@ -1567,13 +1797,13 @@ WRITE-REAL.
             MOVE DIGBUF(2:RL) TO J-OUT(W + 1:RL)
             ADD RL TO W
         ELSE
-            MOVE "0" TO J-OUT(W + 1:1)
+            MOVE CH-ZERO TO J-OUT(W + 1:1)
             ADD 1 TO W
         END-IF
-        MOVE "e" TO J-OUT(W + 1:1)
+        MOVE CH-E TO J-OUT(W + 1:1)
         ADD 1 TO W
         IF X < 0
-            MOVE "-" TO J-OUT(W + 1:1)
+            MOVE CH-MINUS TO J-OUT(W + 1:1)
             ADD 1 TO W
             MOVE ZERO TO A
             SUBTRACT X FROM A
@@ -1592,7 +1822,7 @@ WRITE-REAL.
             MOVE ALL "0" TO J-OUT(W + 1:POW)
             ADD POW TO W
         END-IF
-        MOVE ".0" TO J-OUT(W + 1:2)
+        MOVE LIT-POINT-ZERO TO J-OUT(W + 1:2)
         ADD 2 TO W
         EXIT PARAGRAPH
     END-IF
@@ -1601,14 +1831,14 @@ WRITE-REAL.
     IF PP > 0
         MOVE DIGBUF(1:PP) TO J-OUT(W + 1:PP)
         ADD PP TO W
-        MOVE "." TO J-OUT(W + 1:1)
+        MOVE CH-DOT TO J-OUT(W + 1:1)
         ADD 1 TO W
         MOVE ND TO RL
         SUBTRACT PP FROM RL
         MOVE DIGBUF(PP + 1:RL) TO J-OUT(W + 1:RL)
         ADD RL TO W
     ELSE
-        MOVE "0." TO J-OUT(W + 1:2)
+        MOVE LIT-ZERO-POINT TO J-OUT(W + 1:2)
         ADD 2 TO W
         IF PP < 0
             MOVE ZERO TO RL
@@ -1640,14 +1870,14 @@ DIGITS-OF-IV.
     IF NUM19S-SIGN = "-"
         MOVE "Y" TO NEG
     END-IF
-    MOVE 1 TO K
+    MOVE ONE TO K
     PERFORM UNTIL K >= 19
         IF NUM19S-DIGITS(K:1) NOT = "0"
             EXIT PERFORM
         END-IF
         ADD 1 TO K
     END-PERFORM
-    MOVE 20 TO ND
+    MOVE TWENTY TO ND
     SUBTRACT K FROM ND
     MOVE NUM19S-DIGITS(K:ND) TO DIGBUF(1:ND).
 
@@ -1670,6 +1900,7 @@ DIGITS-OF-A.
         MOVE QUAD(A + 1)(5 - ND:ND) TO DIGBUF(1:ND)
         EXIT PARAGRAPH
     END-IF
+    MOVE ZERO TO ND
     EVALUATE TRUE
         WHEN A < 100000
             MOVE FOUR TO K
@@ -1682,24 +1913,17 @@ DIGITS-OF-A.
         WHEN A < 1000000000
             MOVE EIGHT TO K
         WHEN OTHER
-            MOVE NINE TO K
-    END-EVALUATE
-    MOVE ZERO TO ND
-    IF K = 9
-        *> 10 ** 9: 0, 1 or 2 below 2^31
-        ADD 1 TO ND
-        EVALUATE TRUE
-            WHEN A >= 2000000000
-                MOVE "2" TO DIGBUF(ND:1)
+            *> 10 ** 9: 1 or 2 below 2^31
+            ADD 1 TO ND
+            IF A >= 2000000000
+                MOVE DIGIT-CHARS(3:1) TO DIGBUF(ND:1)
                 SUBTRACT 2000000000 FROM A
-            WHEN A >= 1000000000
-                MOVE "1" TO DIGBUF(ND:1)
+            ELSE
+                MOVE DIGIT-CHARS(2:1) TO DIGBUF(ND:1)
                 SUBTRACT 1000000000 FROM A
-            WHEN OTHER
-                MOVE "0" TO DIGBUF(ND:1)
-        END-EVALUATE
-        MOVE EIGHT TO K
-    END-IF
+            END-IF
+            MOVE EIGHT TO K
+    END-EVALUATE
     PERFORM UNTIL K < 4
         PERFORM CASCADE-DIGIT
         SUBTRACT 1 FROM K
@@ -1713,21 +1937,21 @@ CASCADE-DIGIT.
     IF A < MUL(K, 5)
         IF A < MUL(K, 2)
             IF A < MUL(K, 1)
-                MOVE "0" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(1:1) TO DIGBUF(ND:1)
             ELSE
-                MOVE "1" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(2:1) TO DIGBUF(ND:1)
                 SUBTRACT MUL(K, 1) FROM A
             END-IF
         ELSE
             IF A < MUL(K, 3)
-                MOVE "2" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(3:1) TO DIGBUF(ND:1)
                 SUBTRACT MUL(K, 2) FROM A
             ELSE
                 IF A < MUL(K, 4)
-                    MOVE "3" TO DIGBUF(ND:1)
+                    MOVE DIGIT-CHARS(4:1) TO DIGBUF(ND:1)
                     SUBTRACT MUL(K, 3) FROM A
                 ELSE
-                    MOVE "4" TO DIGBUF(ND:1)
+                    MOVE DIGIT-CHARS(5:1) TO DIGBUF(ND:1)
                     SUBTRACT MUL(K, 4) FROM A
                 END-IF
             END-IF
@@ -1735,22 +1959,22 @@ CASCADE-DIGIT.
     ELSE
         IF A < MUL(K, 7)
             IF A < MUL(K, 6)
-                MOVE "5" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(6:1) TO DIGBUF(ND:1)
                 SUBTRACT MUL(K, 5) FROM A
             ELSE
-                MOVE "6" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(7:1) TO DIGBUF(ND:1)
                 SUBTRACT MUL(K, 6) FROM A
             END-IF
         ELSE
             IF A < MUL(K, 8)
-                MOVE "7" TO DIGBUF(ND:1)
+                MOVE DIGIT-CHARS(8:1) TO DIGBUF(ND:1)
                 SUBTRACT MUL(K, 7) FROM A
             ELSE
                 IF A < MUL(K, 9)
-                    MOVE "8" TO DIGBUF(ND:1)
+                    MOVE DIGIT-CHARS(9:1) TO DIGBUF(ND:1)
                     SUBTRACT MUL(K, 8) FROM A
                 ELSE
-                    MOVE "9" TO DIGBUF(ND:1)
+                    MOVE DIGIT-CHARS(10:1) TO DIGBUF(ND:1)
                     SUBTRACT MUL(K, 9) FROM A
                 END-IF
             END-IF
