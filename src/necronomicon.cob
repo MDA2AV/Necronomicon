@@ -267,6 +267,8 @@ WORKING-STORAGE SECTION.
 01 NAME-LC             PIC X(32).
 01 VALUE-LC            PIC X(256).
 01 LC-I                BINARY-LONG.
+01 TOK-AT              BINARY-LONG.
+01 TOK-LEN             BINARY-LONG.
 01 NUM                 BINARY-DOUBLE.
 01 NUM-COPY            BINARY-DOUBLE.
 01 NUM-OK              PIC X.
@@ -282,7 +284,6 @@ WORKING-STORAGE SECTION.
 01 BODY-AT             BINARY-LONG.
 01 FRAME-END           BINARY-LONG.
 01 COPY-TO             BINARY-LONG.
-01 TALLY-N             BINARY-LONG.
 01 LF-CHAR             PIC X VALUE X"0A".
 *> a byte, lower-cased; and a hex digit's value, 16 for none
 01 LOWER-TABLE         PIC X(256).
@@ -1717,16 +1718,17 @@ READ-DIGITS.
 TAKE-CONNECTION.
     *> close, keep-alive: tokens in a list, in any case
     PERFORM LOWER-VALUE
-    MOVE ZERO TO TALLY-N
-    INSPECT VALUE-LC TALLYING TALLY-N FOR ALL "close"
-    IF TALLY-N > 0
-        MOVE "Y" TO R-CLOSE
-    END-IF
-    MOVE ZERO TO TALLY-N
-    INSPECT VALUE-LC TALLYING TALLY-N FOR ALL "keep-alive"
-    IF TALLY-N > 0
-        MOVE "Y" TO R-KEEP
-    END-IF.
+    MOVE ONE TO LC-I
+    PERFORM UNTIL LC-I > VALUE-LEN
+        PERFORM NEXT-TOKEN
+        IF TOK-LEN = 5 AND VALUE-LC(TOK-AT:5) = "close"
+            MOVE "Y" TO R-CLOSE
+        END-IF
+        IF TOK-LEN = 10 AND VALUE-LC(TOK-AT:10) = "keep-alive"
+            MOVE "Y" TO R-KEEP
+        END-IF
+        PERFORM SKIP-TO-COMMA
+    END-PERFORM.
 
 TAKE-TRANSFER-ENCODING.
     *> chunked is the coding a server must know; any other is not implemented here
@@ -1743,19 +1745,66 @@ TAKE-TRANSFER-ENCODING.
     END-IF.
 
 TAKE-ACCEPT-ENCODING.
-    *> gzip, unless with q=0
-    PERFORM LOWER-VALUE
-    MOVE ZERO TO TALLY-N
-    INSPECT VALUE-LC TALLYING TALLY-N FOR ALL "gzip"
-    IF TALLY-N = 0
-        EXIT PARAGRAPH
+    *> gzip, as a coding in the list, in any case, unless its q is 0
+    IF VALUE-LEN >= 4 AND BUF(VALUE-AT:4) = "gzip"
+        MOVE VALUE-LEN TO TOK-LEN                 *> the usual: "gzip, ...", "gzip"
+        IF TOK-LEN = 4 OR BUF(VALUE-AT + 4:1) = ","
+            MOVE "Y" TO NEC-ACCEPTS-GZIP
+            EXIT PARAGRAPH
+        END-IF
     END-IF
-    MOVE ZERO TO TALLY-N
-    INSPECT VALUE-LC TALLYING TALLY-N FOR ALL "gzip;q=0," ALL "gzip;q=0 "
-        ALL "gzip; q=0," ALL "gzip;q=0.0"
-    IF TALLY-N = 0
-        MOVE "Y" TO NEC-ACCEPTS-GZIP
-    END-IF.
+    PERFORM LOWER-VALUE
+    MOVE ONE TO LC-I
+    PERFORM UNTIL LC-I > VALUE-LEN
+        PERFORM NEXT-TOKEN
+        IF TOK-LEN = 4 AND VALUE-LC(TOK-AT:4) = "gzip"
+            *> ;q=0, 0., 0.0, 0.00, 0.000 refuse it; any other weight takes it
+            MOVE "Y" TO NEC-ACCEPTS-GZIP
+            PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = ","
+                IF VALUE-LC(LC-I:2) = "q="
+                    ADD 2 TO LC-I
+                    IF VALUE-LC(LC-I:1) = "0"
+                        ADD 1 TO LC-I
+                        IF VALUE-LC(LC-I:1) = "."
+                            ADD 1 TO LC-I
+                        END-IF
+                        PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) NOT = "0"
+                            ADD 1 TO LC-I
+                        END-PERFORM
+                        IF LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = "," OR VALUE-LC(LC-I:1) = SPACE
+                           OR VALUE-LC(LC-I:1) = ";" OR VALUE-LC(LC-I:1) = X"09"
+                            MOVE "N" TO NEC-ACCEPTS-GZIP
+                        END-IF
+                    END-IF
+                    EXIT PERFORM
+                END-IF
+                ADD 1 TO LC-I
+            END-PERFORM
+            EXIT PARAGRAPH
+        END-IF
+        PERFORM SKIP-TO-COMMA
+    END-PERFORM.
+
+NEXT-TOKEN.
+    *> the token at VALUE-LC(LC-I:), OWS and commas before it skipped: TOK-AT,
+    *> TOK-LEN; LC-I is left just past it
+    PERFORM UNTIL LC-I > VALUE-LEN
+                  OR (VALUE-LC(LC-I:1) NOT = SPACE AND VALUE-LC(LC-I:1) NOT = X"09"
+                      AND VALUE-LC(LC-I:1) NOT = ",")
+        ADD 1 TO LC-I
+    END-PERFORM
+    MOVE LC-I TO TOK-AT
+    PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = "," OR VALUE-LC(LC-I:1) = ";"
+                  OR VALUE-LC(LC-I:1) = SPACE OR VALUE-LC(LC-I:1) = X"09"
+        ADD 1 TO LC-I
+    END-PERFORM
+    MOVE LC-I TO TOK-LEN
+    SUBTRACT TOK-AT FROM TOK-LEN.
+
+SKIP-TO-COMMA.
+    PERFORM UNTIL LC-I > VALUE-LEN OR VALUE-LC(LC-I:1) = ","
+        ADD 1 TO LC-I
+    END-PERFORM.
 
 READ-CHUNKED.
     *> Chunks: a size in hex, extensions, CR LF, the data, CR LF; the last one is

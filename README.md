@@ -63,6 +63,9 @@ END PROGRAM sum.
   `Vary: Accept-Encoding`.
 - **TLS.** `nec-listen-tls` opens a second port where OpenSSL does the handshake and
   the records: TLS 1.2 and 1.3, the 1.2 suites limited to ECDHE with an AEAD cipher.
+- **JSON.** A document model: a strict RFC 8259 parser into a table of nodes, a writer
+  back to text, and calls to build and change documents. Keys and strings are copies
+  the document owns, unescaped; numbers are integers, or reals held as exact decimals.
 
 ## Building
 
@@ -117,6 +120,37 @@ A handler is a program called with `NEC-CTX` (`copy/necronomicon.cpy`):
 | `nec-to-num` text len num ok | the same, into a `BINARY-DOUBLE` |
 | `nec-sleep` ctx ms | answer later: the handler is called again with `NEC-RESUMED`, `NEC-STATE` as it left it |
 
+## JSON
+
+A document is declared under an 01 of your own, `COPY "nec-json.cpy"`; its nodes,
+child slots and bytes are mapped with `nec-json-nodes.cpy`:
+
+| Call | |
+|---|---|
+| `nec-json-parse` doc text len | the text, parsed: `NJ-ROOT`, or `NJ-ERROR` (1 ended early, 2 a byte out of place, 3 a bad number, 4 a bad string, 5 nested past 1,024, 6 more after the value, 7 out of memory) and `NJ-ERROR-AT` |
+| `nec-json-write` doc node sink | the node as JSON, added to a sink such as `NEC-OUT` |
+| `nec-json-new` doc type node | a node of its own: `n f t i r s a o` |
+| `nec-json-add` doc parent key key-len type node | a new last child of an array or object |
+| `nec-json-set-string` doc node text len | a string's bytes |
+| `nec-json-find` doc object key key-len node | a member by key, 0 when absent |
+| `nec-json-free` doc | its memory back |
+
+A node is 24 bytes: `NJ-TYPE`, a member's key (`NJ-KEY-AT`, `NJ-KEY-LEN`), `NJ-LEN`
+and `NJ-INT-VALUE`. An array's or object's `NJ-LEN` children are `NJ-SLOT(NJ-AT)`
+onwards, so reordering them is moving slots; a real is `NJ-INT-VALUE` times ten to
+the power `NJ-LEN`. A handler changes values in place; the writer writes what is
+there.
+
+## Tests
+
+```sh
+python3 tests/http/run.py build/hello                       # HTTP/1.1, 39 checks
+sh tests/json/build.sh && python3 tests/json/run.py --httparena ../HttpArena
+```
+
+The JSON checks are HttpArena's json profile: JSONTestSuite, its documents, and the
+special cases of its validator, 59 in all.
+
 ## Writing fast COBOL for GnuCOBOL
 
 The framework keeps its hot path to what cobc compiles to plain C, and a handler can
@@ -131,6 +165,8 @@ too:
   than `ZERO`, goes through `cob_move`; constants in `WORKING-STORAGE` do not.
 - A `CALL` from COBOL to COBOL costs about 120 instructions
   (`cob_module_global_enter`); a `CALL` into C, a few.
+- `INSPECT` and intrinsic functions go through libcob too: an `INSPECT ... TALLYING`
+  of a 256-byte field compares at every position, for every pattern.
 
 ## Limits
 
