@@ -1,27 +1,33 @@
 name: ci
 on:
   push:
-    branches: [main]
   pull_request:
 
 jobs:
   test:
     runs-on: ubuntu-24.04
-    # GnuCOBOL 3.2, as Debian 13 packages it
-    container: debian:trixie-slim
+    # GnuCOBOL 3.2, as Debian 13 packages it; privileged, with the runner's kernel
+    # modules, to load the kernel's tls module for the kTLS check
+    container:
+      image: debian:trixie-slim
+      options: --privileged
+      volumes:
+        - /lib/modules:/lib/modules:ro
     steps:
       - name: Tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends gnucobol3 make gcc libssl-dev \
-            libdeflate-dev python3 git ca-certificates openssl
+            libisal-dev python3 git ca-certificates openssl kmod
+      - name: Kernel TLS
+        run: modprobe tls && cat /proc/net/tls_stat
       - uses: actions/checkout@v5
       - name: Build
         run: |
           make
           FLAGS="-free -O2 -fstatic-call -I copy -A -Wno-builtin-declaration-mismatch -A -fno-tree-slp-vectorize"
-          cobc -x $FLAGS -o build/hello examples/hello/hello.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
-          cobc -x $FLAGS -o build/testapp tests/http/testapp.cob build/libnecronomicon.a -ldeflate -lssl -lcrypto
+          cobc -x $FLAGS -o build/hello examples/hello/hello.cob build/libnecronomicon.a -lisal -lssl -lcrypto
+          cobc -x $FLAGS -o build/testapp tests/http/testapp.cob build/libnecronomicon.a -lisal -lssl -lcrypto
       - name: HTTP/1.1
         run: python3 tests/http/run.py build/testapp
       - name: JSON

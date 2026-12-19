@@ -104,6 +104,7 @@ def main():
             except OSError:
                 time.sleep(0.05)
         run()
+        run_gzip()
         if cert:
             run_tls()
         else:
@@ -400,12 +401,74 @@ EDGES = [
 ]
 
 
+def run_gzip():
+    import gzip as _gzip, random as _random
+    print("[gzip]")
+    chunk = (b"necronomicon" * 5462)[:65536]  # test-big writes this chunk again and again
+
+    def big(n):
+        return (chunk * (n // 65536 + 1))[:n]
+
+    def gunzip(b):
+        try:
+            return _gzip.decompress(b)
+        except Exception as e:  # noqa: BLE001
+            return repr(e).encode()
+
+    st, h, b = get(b"/big/5000", b"Accept-Encoding: gzip, br\r\n")
+    check("gzip for a client that accepts it, with Vary",
+          st == 200 and h.get("content-encoding") == "gzip" and h.get("vary") == "Accept-Encoding"
+          and len(b) < 5000 and gunzip(b) == big(5000), (st, h, len(b)))
+    st, h, b = get(b"/big/5000")
+    check("no Accept-Encoding: the body as it is, with Vary",
+          st == 200 and "content-encoding" not in h and h.get("vary") == "Accept-Encoding" and b == big(5000),
+          (st, h, len(b)))
+    st, h, b = get(b"/big/100", b"Accept-Encoding: gzip\r\n")
+    check("under 256 bytes: not compressed", st == 200 and "content-encoding" not in h and b == big(100), (st, h, b))
+    st, h, b = get(b"/big/1000000", b"Accept-Encoding: gzip\r\n")
+    check("a body larger than the output buffer, gzipped", st == 200 and h.get("content-encoding") == "gzip"
+          and gunzip(b) == big(1000000), (st, h, len(b)))
+    noise = _random.Random(5).randbytes(4000)
+    with open("/tmp/necro-test-file.txt", "wb") as f:
+        f.write(noise)
+    st, h, b = get(b"/file", b"Accept-Encoding: gzip\r\n")
+    os.unlink("/tmp/necro-test-file.txt")
+    check("a body gzip would not make smaller goes as it is", st == 200 and "content-encoding" not in h
+          and h.get("vary") == "Accept-Encoding" and b == noise, (st, h, len(b)))
+
+
 def tls_client():
     import ssl
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+    ctx.options &= ~getattr(ssl, "OP_ENABLE_KTLS", 0)  # the client decrypts in Python's OpenSSL
     return ctx
+
+
+def tls_stat():
+    with open("/proc/net/tls_stat") as f:
+        return {k: int(v) for k, v in (line.split() for line in f if line.strip())}
+
+
+def tls_kernel_tx():
+    # with the kernel's tls module loaded: the server's sends are encrypted by the
+    # kernel, and its reads stay in OpenSSL
+    if not os.path.exists("/proc/net/tls_stat"):
+        print("  SKIP kTLS: no tls module here (/proc/net/tls_stat)")
+        return
+    before = tls_stat()
+    s = tls_client().wrap_socket(socket.create_connection(("127.0.0.1", TLS_PORT), timeout=5),
+                                 server_hostname="localhost")
+    s.sendall(b"GET /sum?a=40&b=2 HTTP/1.1\r\nHost: t\r\n\r\n")
+    st, h, b, _ = read_response(s)
+    after = tls_stat()
+    s.close()
+    print(f"  tls_stat: TlsTxSw {before.get('TlsTxSw')}->{after.get('TlsTxSw')}, "
+          f"TlsRxSw {before.get('TlsRxSw')}->{after.get('TlsRxSw')}")
+    check("kTLS: the kernel encrypts what the server sends, OpenSSL decrypts what it reads",
+          (st, b) == (200, b"42") and after["TlsTxSw"] > before["TlsTxSw"] and after["TlsRxSw"] == before["TlsRxSw"],
+          (st, b, before, after))
 
 
 def tls_records(requests):
@@ -457,7 +520,7 @@ def tls_read(s, obj, inc, n):
 def run_tls():
     print("[tls]")
     for name, fn in [("tls after a failed handshake", tls_split_record), ("tls read ahead", tls_read_ahead),
-                     ("tls large", tls_large)]:
+                     ("tls large", tls_large), ("tls kernel sends", tls_kernel_tx)]:
         try:
             fn()
         except Exception as e:  # noqa: BLE001
