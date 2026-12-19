@@ -155,6 +155,32 @@ def run():
     check("a JSON body, parsed and written back", st == 200 and _json.loads(b) == _json.loads(doc), (st, b))
     st, h, b = ask(b"POST /json HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n{nope")
     check("a body that is not JSON: 400", st == 400, st)
+    st, h, b = get(b"/shape")
+    want = {"id": -12345, "big": 9007199254740991, 'na"me': 'say "hi"\n\\ end', "ok": True, "no": False,
+            "tags": ["a", "bb", ""], "inner": {"a": 0, "deeper": {"b": 99999}},
+            "kids": [{"n": 7, "s": "xy"}, {"n": 2147483647, "s": "zzzz"}], "last": 42}
+    try:
+        got = _json.loads(b)
+    except ValueError:
+        got = b
+    check("a record written by its shape", st == 200 and got == want, (st, b[:300]))
+    st, h, b = get(b"/shape2")
+    want = {"i1": 0, "i2": 9, "i3": 10, "i4": 9999, "i5": 10000, "i6": 99999999, "i7": 100000000,
+            "i8": 2147483647, "i9": -2147483648, "i10": -1, "i11": -10000,
+            "l1": 2147483648, "l2": -2147483649, "l3": -9223372036854775808, "l4": 5, "l5": -5,
+            "none": [], "after": 3, "o": {"long": "abcdefghijklmnopqrstuvwxyz0123456789ABCD"},
+            "pm": "plain words", "pms": ["x", 'q"'],
+            "short": "12345678", "empty": "", "nokids": [],
+            "kids": [{"name": "kid", "grand": [{"g": 1}, {"g": 11}], "words": ["w", 'a"b']},
+                     {"name": "kid", "grand": [], "words": ["w"]},
+                     {"name": "kid", "grand": [{"g": 3}], "words": []}],
+            "tail": "end"}
+    try:
+        got = _json.loads(b)
+    except ValueError:
+        got = b
+    check("a shape's edges: numbers, empty arrays, records in records", st == 200 and got == want,
+          (st, b[:400]))
     st, h, b = ask(b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello")
     check("Content-Length body", b == b"hello", b)
     st, h, b = ask(b"POST /echo HTTP/1.1\r\nhost: t\r\ncontent-length: 3\r\n\r\nabc")
