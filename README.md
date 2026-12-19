@@ -1,2 +1,145 @@
 # Necronomicon
-Old witchraft
+
+An HTTP/1.1 server framework in COBOL. Routes, handlers, middleware, timers, TLS and
+gzip, on one epoll loop per CPU, with every system call made from COBOL.
+
+```cobol
+IDENTIFICATION DIVISION.
+PROGRAM-ID. app.
+PROCEDURE DIVISION.
+    CALL "nec-route" USING "GET" "/sum?a&b" "sum"
+    CALL "nec-run"
+    STOP RUN.
+END PROGRAM app.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. sum.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 TOTAL BINARY-LONG.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+PROCEDURE DIVISION USING NEC-CTX.
+    MOVE NEC-ARG-INT(1) TO TOTAL
+    ADD NEC-ARG-INT(2) TO TOTAL
+    SET NEC-TYPE-TEXT TO TRUE
+    CALL "nec-write-int" USING NEC-CTX TOTAL
+    GOBACK.
+END PROGRAM sum.
+```
+
+`GET /sum?a=13&b=42` answers `55`. [examples/hello](examples/hello/hello.cob) also has an echo and an answer that waits.
+
+## How it works
+
+- **Workers.** One process per CPU the process may run on (its affinity mask, so a
+  container's cpuset), or `NEC_WORKERS`. Each opens its own listening sockets with
+  `SO_REUSEPORT`, so the kernel spreads connections over them, and runs an epoll loop
+  of its own. Nothing is shared between workers. The parent only waits for a signal,
+  or for a worker that died; workers die with it.
+- **Connections.** A table indexed by descriptor, 56 bytes a row. A connection holds a
+  buffer only while part of a request, or of a response, is waiting: requests are read
+  into the worker's own buffer, so an idle connection costs its row and the kernel's
+  socket. A listener hands over one connection per wait; the rest stay in the kernel's
+  queue, where any worker may take them.
+- **HTTP/1.1.** A request is parsed in one pass. An LF placed after the last byte read
+  stops every scan for a line's end, so no scan tests for the buffer's end. Keep-alive,
+  pipelining, `Content-Length` and chunked bodies, `Expect: 100-continue`, `HEAD`,
+  absolute-form targets, bare LF line ends; 400, 413, 431, 501 and 505 where the
+  request calls for them.
+- **Routing.** A route is a method and a path pattern: literal runs and `{params}`,
+  each taking one segment, then the `?names` of query parameters to bind. The first
+  route with the method and path wins; a path with no route for its method gets 405,
+  no route at all 404. `HEAD` takes a `GET` route.
+- **Answering later.** A handler that calls `nec-sleep` returns at once; the
+  connection waits, and so do requests pipelined behind it, and the handler is called
+  again when the time is up. Deadlines sit in a pairing heap, and the loop's wait
+  (`epoll_pwait2`) lasts until the earliest. Nothing ticks while there is nothing to do.
+- **Responses.** `Server`, `Date` (written once a second), `Content-Type`,
+  `Content-Length`, then the handler's own headers. Responses to a connection's
+  pipelined requests go out in one `send`.
+- **gzip.** `nec-gzip` compresses text, JSON and HTML responses of 256 bytes or more
+  with libdeflate, for requests whose `Accept-Encoding` allows gzip, and adds
+  `Vary: Accept-Encoding`.
+- **TLS.** `nec-listen-tls` opens a second port where OpenSSL does the handshake and
+  the records: TLS 1.2 and 1.3, the 1.2 suites limited to ECDHE with an AEAD cipher.
+
+## Building
+
+GnuCOBOL 3.2, OpenSSL and libdeflate. `make` builds `build/libnecronomicon.a`; an
+application links it:
+
+```sh
+make
+cobc -x -free -O2 -fstatic-call -I copy -o hello examples/hello/hello.cob \
+     build/libnecronomicon.a -ldeflate -lssl -lcrypto
+./hello
+```
+
+`-fstatic-call` makes each `CALL` a plain C call. On Debian 13: `gnucobol3`,
+`libssl-dev`, `libdeflate-dev`.
+
+## API
+
+Starting, before `nec-run`:
+
+| Call | |
+|---|---|
+| `nec-route` method pattern handler | `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` or `*`; a pattern such as `/users/{id}/posts?page&size`; a program's name |
+| `nec-use` handler | a program called with `NEC-CTX` before any route; setting `NEC-ANSWERED` ends the request there |
+| `nec-listen` port | the plain port: 8080 unless set, 0 for none |
+| `nec-listen-tls` port cert key | a TLS port, with PEM files |
+| `nec-gzip` level | libdeflate's level, 1 to 12; 0 is off |
+| `nec-max-body` bytes | the largest body taken, 16 MiB unless set |
+| `nec-workers` count | worker processes, one per CPU unless set |
+| `nec-run` | serve; it does not return |
+
+A handler is a program called with `NEC-CTX` (`copy/necronomicon.cpy`):
+
+- **The request:** `NEC-METHOD` (88s `NEC-GET`, `NEC-POST`, ...), the path and query
+  as offsets into the request's bytes, the headers likewise, the body as a pointer and
+  length (`copy/nec-views.cpy` maps both). The route's parameters, path ones first:
+  `NEC-ARG-NUM(n)` and, for up to nine digits, `NEC-ARG-INT(n)`, with `NEC-ARG-KIND(n)`
+  saying which holds; their text at `NEC-ARG-AT(n)`, `NEC-ARG-LEN(n)`.
+- **The response:** `NEC-STATUS` (200 unless set), `NEC-TYPE` (88s
+  `NEC-TYPE-TEXT`, `-JSON`, `-HTML`, `-OCTETS`, or `-OWN` with `NEC-OWN-TYPE`),
+  `NEC-CLOSE`, and the body through these calls:
+
+| Call | |
+|---|---|
+| `nec-write` ctx data len | bytes to the body |
+| `nec-write-text` ctx text | a literal or field, whole |
+| `nec-write-int` ctx int | a `BINARY-LONG`, in decimal |
+| `nec-write-num` ctx num | a `BINARY-DOUBLE`, in decimal |
+| `nec-header` ctx name value | a response header |
+| `nec-find-header` ctx name at len | a request header's value, in any case of its name |
+| `nec-to-int` text len int ok | a whole number from bytes, into a `BINARY-LONG` |
+| `nec-to-num` text len num ok | the same, into a `BINARY-DOUBLE` |
+| `nec-sleep` ctx ms | answer later: the handler is called again with `NEC-RESUMED`, `NEC-STATE` as it left it |
+
+## Writing fast COBOL for GnuCOBOL
+
+The framework keeps its hot path to what cobc compiles to plain C, and a handler can
+too:
+
+- `ADD` and `SUBTRACT` on `BINARY-LONG` items, or of a `BINARY-LONG` or literal into
+  a `BINARY-DOUBLE`, are plain C. Adding a `BINARY-DOUBLE` field goes through libcob,
+  about 450 instructions. That is why the API has `-int` variants.
+- `COMPUTE`, `MULTIPLY`, `DIVIDE` and `... GIVING` use GMP decimals. A program that
+  has any of them, anywhere, also allocates its decimals on every call.
+- A `MOVE` between binary items of different sizes, or of a numeric literal other
+  than `ZERO`, goes through `cob_move`; constants in `WORKING-STORAGE` do not.
+- A `CALL` from COBOL to COBOL costs about 120 instructions
+  (`cob_module_global_enter`); a `CALL` into C, a few.
+
+## Limits
+
+- HTTP/1.1 only, over IPv4.
+- No idle or request timeouts yet.
+- The request is gone once a handler that slept is called again: what it needs later
+  goes in `NEC-STATE`.
+- Query values are passed as they came, not percent-decoded.
+
+## License
+
+MIT.
