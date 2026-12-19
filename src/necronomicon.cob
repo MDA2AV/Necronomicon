@@ -165,6 +165,8 @@ WORKING-STORAGE SECTION.
 01 PORT-SHOWN          PIC Z(4)9.
 01 TLS-PORT-SHOWN      PIC Z(4)9.
 01 WORKER-I            BINARY-LONG.
+01 WORKER-PIDS.
+   05 WORKER-PID       BINARY-LONG OCCURS 1024.
 01 PARENT-PID          BINARY-LONG.
 01 CPU-MASK            PIC X(128).          *> cpu_set_t: 1,024 CPUs
 01 MASK-I              BINARY-LONG.
@@ -176,7 +178,8 @@ WORKING-STORAGE SECTION.
 *> ── Sockets and events ──────────────────────────────────────────────────────
 01 LISTEN-ADDR.                             *> struct sockaddr_in: 0.0.0.0:port
    05 LA-FAMILY        BINARY-SHORT UNSIGNED VALUE 2.
-   05 LA-PORT          PIC 9(4) COMP.       *> COMP is big-endian: network order
+   05 LA-PORT-HI       BINARY-CHAR UNSIGNED.    *> the port in network order: high
+   05 LA-PORT-LO       BINARY-CHAR UNSIGNED.    *> byte first
    05 LA-ADDR          PIC X(4) VALUE LOW-VALUES.
    05 FILLER           PIC X(8) VALUE LOW-VALUES.
 01 LISTEN-FD           BINARY-LONG.
@@ -607,6 +610,9 @@ RUN-SERVER.
     CALL "sigaddset" USING BY REFERENCE SIG-SET BY VALUE SIG-CHLD RETURNING CALL-RESULT
     CALL "sigprocmask" USING BY VALUE SIG-BLOCK BY REFERENCE SIG-SET BY VALUE 0
         RETURNING CALL-RESULT
+    IF WORKERS > 1024
+        MOVE 1024 TO WORKERS
+    END-IF
     PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
         CALL "fork" RETURNING CALL-RESULT
         IF RESULT = 0
@@ -616,6 +622,7 @@ RUN-SERVER.
             DISPLAY "necronomicon: fork failed" UPON SYSERR
             EXIT PERFORM
         END-IF
+        MOVE RESULT TO WORKER-PID(WORKER-I)
     END-PERFORM
     MOVE WORKERS TO WORKERS-SHOWN
     MOVE CFG-PORT TO PORT-SHOWN
@@ -631,20 +638,30 @@ RUN-SERVER.
     PERFORM SUPERVISE.
 
 SUPERVISE.
+    *> SIGTERM or SIGINT stops the workers, and then the parent; a worker that
+    *> stops on its own stops the rest
     PERFORM FOREVER
         CALL "sigwaitinfo" USING BY REFERENCE SIG-SET BY VALUE 0 RETURNING CALL-RESULT
         EVALUATE RESULT
             WHEN SIG-CHLD
                 DISPLAY "necronomicon: a worker stopped; stopping" UPON SYSERR
-                CALL "kill" USING BY VALUE 0 BY VALUE SIG-TERM RETURNING CALL-RESULT
+                PERFORM STOP-WORKERS
                 MOVE 1 TO RETURN-CODE
                 STOP RUN
             WHEN SIG-TERM
             WHEN SIG-INT
-                CALL "kill" USING BY VALUE 0 BY VALUE SIG-TERM RETURNING CALL-RESULT
+                PERFORM STOP-WORKERS
                 MOVE 0 TO RETURN-CODE
                 STOP RUN
         END-EVALUATE
+    END-PERFORM.
+
+STOP-WORKERS.
+    PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
+        IF WORKER-PID(WORKER-I) > 0
+            CALL "kill" USING BY VALUE WORKER-PID(WORKER-I) BY VALUE SIG-TERM
+                RETURNING CALL-RESULT
+        END-IF
     END-PERFORM.
 
 PREPARE-TABLES.
@@ -666,8 +683,14 @@ PREPARE-TABLES.
     END-PERFORM.
 
 COUNT-WORKERS.
-    *> one for every CPU this process may run on - the container's cpuset - unless
-    *> NEC_WORKERS or nec-workers says otherwise
+    *> NEC_PORT, when set, is the plain port whatever nec-listen said
+    MOVE SPACES TO ENV-VALUE
+    ACCEPT ENV-VALUE FROM ENVIRONMENT "NEC_PORT"
+    IF ENV-VALUE NOT = SPACES
+        MOVE FUNCTION NUMVAL(ENV-VALUE) TO CFG-PORT
+    END-IF
+    *> one worker for every CPU this process may run on - the container's cpuset -
+    *> unless NEC_WORKERS or nec-workers says otherwise
     MOVE CFG-WORKERS TO WORKERS
     MOVE SPACES TO ENV-VALUE
     ACCEPT ENV-VALUE FROM ENVIRONMENT "NEC_WORKERS"
@@ -748,7 +771,7 @@ WORKER-MAIN.
         SET ZBUF-PTR TO CALL-RESULT
     END-IF
     IF CFG-PORT > 0
-        MOVE CFG-PORT TO LA-PORT
+        DIVIDE CFG-PORT BY 256 GIVING LA-PORT-HI REMAINDER LA-PORT-LO
         PERFORM OPEN-LISTENER
         MOVE LISTEN-FD TO SOCK
         PERFORM ENSURE-CONN-ROW
@@ -756,7 +779,7 @@ WORKER-MAIN.
     END-IF
     IF CFG-TLS-PORT > 0
         PERFORM OPEN-TLS
-        MOVE CFG-TLS-PORT TO LA-PORT
+        DIVIDE CFG-TLS-PORT BY 256 GIVING LA-PORT-HI REMAINDER LA-PORT-LO
         PERFORM OPEN-LISTENER
         MOVE LISTEN-FD TO TLS-LISTEN-FD SOCK
         PERFORM ENSURE-CONN-ROW
@@ -785,8 +808,7 @@ OPEN-LISTENER.
     CALL "bind" USING BY VALUE LISTEN-FD BY REFERENCE LISTEN-ADDR BY VALUE 16
         RETURNING CALL-RESULT
     IF RESULT < 0
-        DISPLAY "necronomicon: bind to port " LA-PORT " failed, errno " SYS-ERRNO
-            UPON SYSERR
+        DISPLAY "necronomicon: bind failed, errno " SYS-ERRNO UPON SYSERR
         STOP RUN
     END-IF
     CALL "listen" USING BY VALUE LISTEN-FD BY VALUE 65535 RETURNING CALL-RESULT
@@ -1352,6 +1374,14 @@ PARSE-REQUEST.
     END-PERFORM
     IF P > BEND
         PERFORM CHECK-HEAD-SIZE
+        EXIT PARAGRAPH
+    END-IF
+    *> a head that came in parts is held to the same size
+    MOVE P TO Q
+    SUBTRACT P0 FROM Q
+    IF Q > MAX-HEAD
+        MOVE ST-431 TO R-STATUS
+        PERFORM REFUSE-REQUEST
         EXIT PARAGRAPH
     END-IF
     *> what the head says about the request
