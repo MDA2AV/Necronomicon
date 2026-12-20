@@ -133,6 +133,33 @@ A handler is a program called with `NEC-CTX` (`copy/necronomicon.cpy`):
 | `nec-to-int` text len int ok | a whole number from bytes, into a `BINARY-LONG` |
 | `nec-to-num` text len num ok | the same, into a `BINARY-DOUBLE` |
 | `nec-sleep` ctx ms | answer later: the handler is called again with `NEC-RESUMED`, `NEC-STATE` as it left it |
+| `nec-query-next` ctx pos found name-at name-len value-at value-len | the query's pairs one at a time, every one - a name twice is two pairs - as offsets, not decoded: `pos` 0 to begin, then as the call before left it; `found` N at the end; `value-at` 0 for a pair with no `=` |
+| `nec-url-decode` text len out out-len ok | each `%XY` turned into its byte, into `out`, which needs room for `len` bytes (it may be `text` itself); `ok` N, `out-len` 0, for a `%` without two hex digits; `+` stays `+` |
+| `nec-form-parse` ctx form | a `multipart/form-data` body's parts, below |
+
+Route parameters and query values arrive as they came, percent-encoded:
+`nec-url-decode` decodes them. What it gives back may hold any byte - `/`, `..`,
+NUL - so a decoded parameter is no safe file name. A route's `?names` take each
+name's first value; `nec-query-next` sees them all, for a handler that must refuse
+a repeated or an unknown parameter.
+
+### Forms
+
+`nec-form-parse` takes a `multipart/form-data` body (RFC 7578) apart, into an 01 of
+your own with `COPY "nec-form.cpy"`: for each part, its `name`, whether it is a file
+(`NF-FILE`: it has a `filename`, empty for a file input left empty), the filename,
+its `Content-Type` and its bytes, as offsets into the body (`NEC-BODY-BYTES`).
+Nothing is copied and no file is written: the body, uploads with it, is in memory,
+up to `nec-max-body`. `NF-ERROR` says why a body was not taken: 1 not
+`multipart/form-data` (answer 415); 2 a boundary missing, empty, past 70 bytes or
+given twice, or malformed parameters; 3 not a multipart body in that boundary (CR LF
+lines, as RFC 2046 has them), or a part without a `form-data` disposition and a
+name, or with a name or filename given twice; 4 more than 256 parts.
+
+Quoted names and filenames are not unescaped. A quote ends one unless a `\` comes
+before it and more of the value after it: browsers send `"` as `%22` and leave `\`
+alone, Go and `curl --form-escape` send `\"`, and both are read. `filename*` is
+passed over.
 
 ## JSON
 
@@ -219,7 +246,10 @@ too:
 - No idle or request timeouts yet.
 - The request is gone once a handler that slept is called again: what it needs later
   goes in `NEC-STATE`.
-- Query values are passed as they came, not percent-decoded.
+- Query values and route parameters are passed as they came: `nec-url-decode`
+  decodes them.
+- Linux on x86-64: system calls are made by number, and `epoll_event` is laid out
+  as x86-64 packs it. `make` stops anywhere else.
 
 ## License
 

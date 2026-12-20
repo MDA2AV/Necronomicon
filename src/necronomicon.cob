@@ -685,16 +685,22 @@ RUN-SERVER.
     PERFORM VARYING WORKER-I FROM 1 BY 1 UNTIL WORKER-I > WORKERS
         PERFORM START-WORKER
     END-PERFORM
-    MOVE WORKERS TO WORKERS-SHOWN
-    MOVE CFG-PORT TO PORT-SHOWN
-    IF CFG-TLS-PORT > 0
-        MOVE CFG-TLS-PORT TO TLS-PORT-SHOWN
-        DISPLAY "necronomicon: " FUNCTION TRIM(WORKERS-SHOWN) " workers on :"
-            FUNCTION TRIM(PORT-SHOWN) " and :" FUNCTION TRIM(TLS-PORT-SHOWN) " (TLS)"
-            UPON SYSERR
-    ELSE
-        DISPLAY "necronomicon: " FUNCTION TRIM(WORKERS-SHOWN) " workers on :"
-            FUNCTION TRIM(PORT-SHOWN) UPON SYSERR
+    *> a line on starting only when NEC_VERBOSE is set: errors aside, nothing is
+    *> written unless asked for
+    MOVE SPACES TO ENV-VALUE
+    ACCEPT ENV-VALUE FROM ENVIRONMENT "NEC_VERBOSE"
+    IF ENV-VALUE NOT = SPACES
+        MOVE WORKERS TO WORKERS-SHOWN
+        MOVE CFG-PORT TO PORT-SHOWN
+        IF CFG-TLS-PORT > 0
+            MOVE CFG-TLS-PORT TO TLS-PORT-SHOWN
+            DISPLAY "necronomicon: " FUNCTION TRIM(WORKERS-SHOWN) " workers on :"
+                FUNCTION TRIM(PORT-SHOWN) " and :" FUNCTION TRIM(TLS-PORT-SHOWN) " (TLS)"
+                UPON SYSERR
+        ELSE
+            DISPLAY "necronomicon: " FUNCTION TRIM(WORKERS-SHOWN) " workers on :"
+                FUNCTION TRIM(PORT-SHOWN) UPON SYSERR
+        END-IF
     END-IF
     PERFORM SUPERVISE.
 

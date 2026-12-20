@@ -8,6 +8,11 @@ SRC      := $(wildcard src/*.cob)
 OBJ      := $(patsubst src/%.cob,build/%.o,$(SRC))
 COPYBOOKS := $(wildcard copy/*.cpy)
 
+# system calls are made by number, and epoll_event laid out, as on x86-64 Linux
+ifneq ($(shell uname -m),x86_64)
+$(error Necronomicon runs on x86-64 Linux only; this is $(shell uname -m))
+endif
+
 all: build/libnecronomicon.a
 
 build/%.o: src/%.cob $(COPYBOOKS) | build
