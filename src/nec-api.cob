@@ -574,3 +574,180 @@ PROCEDURE DIVISION USING NEC-CTX F-PATH.
     CALL "close" USING BY VALUE FILE-FD RETURNING CALL-RESULT
     GOBACK.
 END PROGRAM nec-write-file.
+
+*> nec-url-decode text len out out-len ok: text(1:len) with each %XY - two hex
+*> digits, in either case - turned into the byte it stands for, into out: out-len
+*> bytes, never more than len. out needs room for len bytes; it may be text
+*> itself, and out-len may be len. ok is N, and out-len 0, when a % is not
+*> followed by two hex digits. A + stays a +: that it means a space in an HTML
+*> form's query is the caller's to say. What decodes may hold any byte - "/",
+*> "..", NUL - so a decoded path parameter is not a safe file name.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-url-decode.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 Q                       BINARY-LONG.
+01 IN-LEN                  BINARY-LONG.
+01 LAST-Q                  BINARY-LONG.
+01 NIBBLE                  BINARY-LONG.
+01 BYTE-VALUE              BINARY-LONG.
+01 CH-X                    PIC X.
+01 CH-N REDEFINES CH-X     BINARY-CHAR UNSIGNED.
+01 SIXTEENS-VALUES.
+   05 FILLER               BINARY-LONG VALUE 0.
+   05 FILLER               BINARY-LONG VALUE 16.
+   05 FILLER               BINARY-LONG VALUE 32.
+   05 FILLER               BINARY-LONG VALUE 48.
+   05 FILLER               BINARY-LONG VALUE 64.
+   05 FILLER               BINARY-LONG VALUE 80.
+   05 FILLER               BINARY-LONG VALUE 96.
+   05 FILLER               BINARY-LONG VALUE 112.
+   05 FILLER               BINARY-LONG VALUE 128.
+   05 FILLER               BINARY-LONG VALUE 144.
+   05 FILLER               BINARY-LONG VALUE 160.
+   05 FILLER               BINARY-LONG VALUE 176.
+   05 FILLER               BINARY-LONG VALUE 192.
+   05 FILLER               BINARY-LONG VALUE 208.
+   05 FILLER               BINARY-LONG VALUE 224.
+   05 FILLER               BINARY-LONG VALUE 240.
+01 SIXTEENS REDEFINES SIXTEENS-VALUES.
+   05 SIXTEEN-TIMES        BINARY-LONG OCCURS 16.
+LINKAGE SECTION.
+01 U-TEXT                  PIC X(268435456).
+01 U-LEN                   BINARY-LONG.
+01 U-OUT                   PIC X(268435456).
+01 U-OUT-LEN               BINARY-LONG.
+01 U-OK                    PIC X.
+PROCEDURE DIVISION USING U-TEXT U-LEN U-OUT U-OUT-LEN U-OK.
+    MOVE U-LEN TO IN-LEN                        *> before out-len, which may be it
+    MOVE ZERO TO U-OUT-LEN
+    MOVE "Y" TO U-OK
+    MOVE 1 TO Q
+    PERFORM UNTIL Q > IN-LEN
+        ADD 1 TO U-OUT-LEN
+        IF U-TEXT(Q:1) NOT = "%"
+            MOVE U-TEXT(Q:1) TO U-OUT(U-OUT-LEN:1)
+            ADD 1 TO Q
+        ELSE
+            MOVE Q TO LAST-Q
+            ADD 2 TO LAST-Q
+            IF LAST-Q > IN-LEN
+                PERFORM REFUSE
+                GOBACK
+            END-IF
+            ADD 1 TO Q
+            PERFORM READ-NIBBLE
+            IF NIBBLE < 0
+                PERFORM REFUSE
+                GOBACK
+            END-IF
+            MOVE SIXTEEN-TIMES(NIBBLE + 1) TO BYTE-VALUE
+            ADD 1 TO Q
+            PERFORM READ-NIBBLE
+            IF NIBBLE < 0
+                PERFORM REFUSE
+                GOBACK
+            END-IF
+            ADD NIBBLE TO BYTE-VALUE
+            MOVE BYTE-VALUE TO CH-N
+            MOVE CH-X TO U-OUT(U-OUT-LEN:1)
+            ADD 1 TO Q
+        END-IF
+    END-PERFORM
+    GOBACK.
+
+REFUSE.
+    MOVE "N" TO U-OK
+    MOVE ZERO TO U-OUT-LEN.
+
+READ-NIBBLE.
+    MOVE U-TEXT(Q:1) TO CH-X
+    MOVE CH-N TO NIBBLE
+    EVALUATE TRUE
+        WHEN CH-X >= "0" AND CH-X <= "9"
+            SUBTRACT 48 FROM NIBBLE
+        WHEN CH-X >= "a" AND CH-X <= "f"
+            SUBTRACT 87 FROM NIBBLE
+        WHEN CH-X >= "A" AND CH-X <= "F"
+            SUBTRACT 55 FROM NIBBLE
+        WHEN OTHER
+            MOVE -1 TO NIBBLE
+    END-EVALUATE.
+END PROGRAM nec-url-decode.
+
+*> nec-query-next ctx pos found name-at name-len value-at value-len: the query's
+*> name=value pairs one at a time, all of them, as they came - a name twice is two
+*> pairs. pos is 0 for the first, then what the call before left in it: each call
+*> moves it past the pair it gives. found is N when none is left. The name and the value are offsets into the
+*> request's bytes (NEC-REQ-BYTES), not decoded: nec-url-decode decodes them.
+*> value-at is 0 for a pair with no "=". Empty pairs, as in "a=1&&b=2", are passed
+*> over.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. nec-query-next.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 QS                      BINARY-LONG.
+01 QUERY-END               BINARY-LONG.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+01 Q-POS                   BINARY-LONG.
+01 Q-FOUND                 PIC X.
+01 Q-NAME-AT               BINARY-LONG.
+01 Q-NAME-LEN              BINARY-LONG.
+01 Q-VALUE-AT              BINARY-LONG.
+01 Q-VALUE-LEN             BINARY-LONG.
+PROCEDURE DIVISION USING NEC-CTX Q-POS Q-FOUND Q-NAME-AT Q-NAME-LEN Q-VALUE-AT
+        Q-VALUE-LEN.
+    MOVE "N" TO Q-FOUND
+    MOVE ZERO TO Q-NAME-AT Q-NAME-LEN Q-VALUE-AT Q-VALUE-LEN
+    IF NEC-QUERY-AT = 0 OR Q-POS < 0
+        GOBACK
+    END-IF
+    IF Q-POS >= NEC-QUERY-LEN
+        MOVE NEC-QUERY-LEN TO Q-POS
+        GOBACK
+    END-IF
+    SET ADDRESS OF NEC-REQ-BYTES TO NEC-REQ-PTR
+    MOVE NEC-QUERY-AT TO QUERY-END
+    ADD NEC-QUERY-LEN TO QUERY-END              *> one past the query
+    MOVE NEC-QUERY-AT TO QS
+    ADD Q-POS TO QS
+    PERFORM UNTIL QS >= QUERY-END
+        IF NEC-REQ-BYTES(QS:1) NOT = "&"
+            EXIT PERFORM
+        END-IF
+        ADD 1 TO QS
+    END-PERFORM
+    IF QS >= QUERY-END
+        MOVE NEC-QUERY-LEN TO Q-POS
+        GOBACK
+    END-IF
+    MOVE "Y" TO Q-FOUND
+    MOVE QS TO Q-NAME-AT
+    PERFORM UNTIL QS >= QUERY-END
+        IF NEC-REQ-BYTES(QS:1) = "=" OR NEC-REQ-BYTES(QS:1) = "&"
+            EXIT PERFORM
+        END-IF
+        ADD 1 TO QS
+    END-PERFORM
+    MOVE QS TO Q-NAME-LEN
+    SUBTRACT Q-NAME-AT FROM Q-NAME-LEN
+    IF QS < QUERY-END
+        IF NEC-REQ-BYTES(QS:1) = "="
+            ADD 1 TO QS
+            MOVE QS TO Q-VALUE-AT
+            PERFORM UNTIL QS >= QUERY-END
+                IF NEC-REQ-BYTES(QS:1) = "&"
+                    EXIT PERFORM
+                END-IF
+                ADD 1 TO QS
+            END-PERFORM
+            MOVE QS TO Q-VALUE-LEN
+            SUBTRACT Q-VALUE-AT FROM Q-VALUE-LEN
+        END-IF
+    END-IF
+    MOVE QS TO Q-POS
+    SUBTRACT NEC-QUERY-AT FROM Q-POS
+    GOBACK.
+END PROGRAM nec-query-next.

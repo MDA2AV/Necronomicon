@@ -20,6 +20,10 @@ PROCEDURE DIVISION.
     CALL "nec-route" USING "POST" "/json"           "test-json"
     CALL "nec-route" USING "GET"  "/shape"          "test-shape"
     CALL "nec-route" USING "GET"  "/shape2"         "test-shape2"
+    CALL "nec-route" USING "GET"  "/decode/{text}"  "test-decode"
+    CALL "nec-route" USING "GET"  "/decode-here/{text}" "test-decode-here"
+    CALL "nec-route" USING "GET"  "/pairs"          "test-pairs"
+    CALL "nec-route" USING "POST" "/form"           "test-form"
     CALL "nec-use" USING "test-guard"
     CALL "nec-use-after" USING "test-stamp"
     CALL "nec-gzip" USING GZIP-LEVEL
@@ -420,3 +424,184 @@ PROCEDURE DIVISION USING NEC-CTX.
     CALL "nec-sleep" USING NEC-CTX NEC-ARG-NUM(1)
     GOBACK.
 END PROGRAM hello-wait.
+
+*> GET /decode/{text}: the parameter, percent-decoded; 400 when it cannot be
+IDENTIFICATION DIVISION.
+PROGRAM-ID. test-decode.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 OUT-TEXT                PIC X(4096).
+01 OUT-LEN                 BINARY-LONG.
+01 DECODED-OK              PIC X.
+01 STATUS-400              BINARY-SHORT UNSIGNED VALUE 400.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+PROCEDURE DIVISION USING NEC-CTX.
+    SET ADDRESS OF NEC-REQ-BYTES TO NEC-REQ-PTR
+    SET NEC-TYPE-OCTETS TO TRUE
+    IF NEC-ARG-LEN(1) > 4096
+        MOVE STATUS-400 TO NEC-STATUS
+        GOBACK
+    END-IF
+    CALL "nec-url-decode" USING NEC-REQ-BYTES(NEC-ARG-AT(1):) NEC-ARG-LEN(1) OUT-TEXT
+        OUT-LEN DECODED-OK
+    IF DECODED-OK = "N"
+        MOVE STATUS-400 TO NEC-STATUS
+        GOBACK
+    END-IF
+    CALL "nec-write" USING NEC-CTX OUT-TEXT OUT-LEN
+    GOBACK.
+END PROGRAM test-decode.
+
+*> GET /pairs?...: every query pair, decoded, a line each: [name]=[value], or
+*> [name] for a pair with no "=", "!" for what does not decode or is over 4 KiB
+IDENTIFICATION DIVISION.
+PROGRAM-ID. test-pairs.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 POS                     BINARY-LONG.
+01 FOUND                   PIC X.
+01 NAME-AT                 BINARY-LONG.
+01 NAME-LEN                BINARY-LONG.
+01 VALUE-AT                BINARY-LONG.
+01 VALUE-LEN               BINARY-LONG.
+01 OUT-TEXT                PIC X(4096).
+01 OUT-LEN                 BINARY-LONG.
+01 DECODED-OK              PIC X.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+PROCEDURE DIVISION USING NEC-CTX.
+    SET ADDRESS OF NEC-REQ-BYTES TO NEC-REQ-PTR
+    SET NEC-TYPE-TEXT TO TRUE
+    MOVE ZERO TO POS
+    PERFORM FOREVER
+        CALL "nec-query-next" USING NEC-CTX POS FOUND NAME-AT NAME-LEN VALUE-AT VALUE-LEN
+        IF FOUND = "N"
+            EXIT PERFORM
+        END-IF
+        CALL "nec-write-text" USING NEC-CTX "["
+        IF NAME-LEN > 4096
+            MOVE "N" TO DECODED-OK
+        ELSE
+            CALL "nec-url-decode" USING NEC-REQ-BYTES(NAME-AT:) NAME-LEN OUT-TEXT OUT-LEN
+                DECODED-OK
+        END-IF
+        IF DECODED-OK = "N"
+            CALL "nec-write-text" USING NEC-CTX "!"
+        ELSE
+            CALL "nec-write" USING NEC-CTX OUT-TEXT OUT-LEN
+        END-IF
+        CALL "nec-write-text" USING NEC-CTX "]"
+        IF VALUE-AT > 0
+            CALL "nec-write-text" USING NEC-CTX "=["
+            IF VALUE-LEN > 4096
+                MOVE "N" TO DECODED-OK
+            ELSE
+                CALL "nec-url-decode" USING NEC-REQ-BYTES(VALUE-AT:) VALUE-LEN OUT-TEXT
+                    OUT-LEN DECODED-OK
+            END-IF
+            IF DECODED-OK = "N"
+                CALL "nec-write-text" USING NEC-CTX "!"
+            ELSE
+                CALL "nec-write" USING NEC-CTX OUT-TEXT OUT-LEN
+            END-IF
+            CALL "nec-write-text" USING NEC-CTX "]"
+        END-IF
+        CALL "nec-write-text" USING NEC-CTX X"0A"
+    END-PERFORM
+    GOBACK.
+END PROGRAM test-pairs.
+
+*> POST /form: a multipart/form-data body's parts, each as a line of its lengths -
+*> name, file flag, filename, media type, data - and then those bytes; 415 or 400
+*> with "error N" when nec-form-parse would not take the body
+IDENTIFICATION DIVISION.
+PROGRAM-ID. test-form.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 FORM-PARTS.
+   COPY "nec-form.cpy".
+01 PART-I                  BINARY-LONG.
+01 ONE                     BINARY-LONG VALUE 1.
+01 STATUS-400              BINARY-SHORT UNSIGNED VALUE 400.
+01 STATUS-415              BINARY-SHORT UNSIGNED VALUE 415.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+PROCEDURE DIVISION USING NEC-CTX.
+    SET NEC-TYPE-OCTETS TO TRUE
+    CALL "nec-form-parse" USING NEC-CTX FORM-PARTS
+    IF NF-ERROR NOT = 0
+        IF NF-ERROR = 1
+            MOVE STATUS-415 TO NEC-STATUS
+        ELSE
+            MOVE STATUS-400 TO NEC-STATUS
+        END-IF
+        CALL "nec-write-text" USING NEC-CTX "error "
+        CALL "nec-write-int" USING NEC-CTX NF-ERROR
+        GOBACK
+    END-IF
+    SET ADDRESS OF NEC-BODY-BYTES TO NEC-BODY-PTR
+    PERFORM VARYING PART-I FROM 1 BY 1 UNTIL PART-I > NF-PART-COUNT
+        CALL "nec-write-int" USING NEC-CTX NF-NAME-LEN(PART-I)
+        CALL "nec-write-text" USING NEC-CTX " "
+        CALL "nec-write" USING NEC-CTX NF-FILE-FLAG(PART-I) ONE
+        CALL "nec-write-text" USING NEC-CTX " "
+        CALL "nec-write-int" USING NEC-CTX NF-FILENAME-LEN(PART-I)
+        CALL "nec-write-text" USING NEC-CTX " "
+        CALL "nec-write-int" USING NEC-CTX NF-TYPE-LEN(PART-I)
+        CALL "nec-write-text" USING NEC-CTX " "
+        CALL "nec-write-int" USING NEC-CTX NF-DATA-LEN(PART-I)
+        CALL "nec-write-text" USING NEC-CTX X"0A"
+        IF NF-NAME-LEN(PART-I) > 0
+            CALL "nec-write" USING NEC-CTX NEC-BODY-BYTES(NF-NAME-AT(PART-I):)
+                NF-NAME-LEN(PART-I)
+        END-IF
+        IF NF-FILENAME-LEN(PART-I) > 0
+            CALL "nec-write" USING NEC-CTX NEC-BODY-BYTES(NF-FILENAME-AT(PART-I):)
+                NF-FILENAME-LEN(PART-I)
+        END-IF
+        IF NF-TYPE-LEN(PART-I) > 0
+            CALL "nec-write" USING NEC-CTX NEC-BODY-BYTES(NF-TYPE-AT(PART-I):)
+                NF-TYPE-LEN(PART-I)
+        END-IF
+        IF NF-DATA-LEN(PART-I) > 0
+            CALL "nec-write" USING NEC-CTX NEC-BODY-BYTES(NF-DATA-AT(PART-I):)
+                NF-DATA-LEN(PART-I)
+        END-IF
+    END-PERFORM
+    GOBACK.
+END PROGRAM test-form.
+
+*> GET /decode-here/{text}: the parameter decoded in place, one length field as
+*> both len and out-len; 400 when it cannot be
+IDENTIFICATION DIVISION.
+PROGRAM-ID. test-decode-here.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 TEXT-BUF                PIC X(4096).
+01 TEXT-LEN                BINARY-LONG.
+01 DECODED-OK              PIC X.
+01 STATUS-400              BINARY-SHORT UNSIGNED VALUE 400.
+LINKAGE SECTION.
+COPY "necronomicon.cpy".
+COPY "nec-views.cpy".
+PROCEDURE DIVISION USING NEC-CTX.
+    SET ADDRESS OF NEC-REQ-BYTES TO NEC-REQ-PTR
+    SET NEC-TYPE-OCTETS TO TRUE
+    IF NEC-ARG-LEN(1) > 4096
+        MOVE STATUS-400 TO NEC-STATUS
+        GOBACK
+    END-IF
+    MOVE NEC-ARG-LEN(1) TO TEXT-LEN
+    MOVE NEC-REQ-BYTES(NEC-ARG-AT(1):TEXT-LEN) TO TEXT-BUF(1:TEXT-LEN)
+    CALL "nec-url-decode" USING TEXT-BUF TEXT-LEN TEXT-BUF TEXT-LEN DECODED-OK
+    IF DECODED-OK = "N"
+        MOVE STATUS-400 TO NEC-STATUS
+        GOBACK
+    END-IF
+    CALL "nec-write" USING NEC-CTX TEXT-BUF TEXT-LEN
+    GOBACK.
+END PROGRAM test-decode-here.

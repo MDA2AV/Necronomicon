@@ -183,6 +183,125 @@ def run():
         got = b
     check("a shape's edges: numbers, empty arrays, records in records", st == 200 and got == want,
           (st, b[:400]))
+    # nec-url-decode: a path parameter, percent-decoded
+    for raw, want in ((b"abc", (200, b"abc")), (b"%41%62%63", (200, b"Abc")), (b"%e2%82%AC", (200, b"\xe2\x82\xac")),
+                      (b"a+b", (200, b"a+b")), (b"%2F%00x", (200, b"/\x00x")), (b"a%2", (400, b"")),
+                      (b"a%zz", (400, b"")), (b"%%41", (400, b"")), (b"%", (400, b""))):
+        st, h, b = get(b"/decode/" + raw)
+        check(f"/decode/{raw.decode()} -> {want}", (st, b) == want, (st, b))
+    for raw, want in ((b"a%41b", (200, b"aAb")), (b"%e2%82%AC%2", (400, b"")), (b"plain", (200, b"plain"))):
+        st, h, b = get(b"/decode-here/" + raw)
+        check(f"decoded in place, one length: /decode-here/{raw.decode()} -> {want}", (st, b) == want, (st, b))
+    # nec-query-next: every pair, in order, repeated names and all
+    for q, want in ((b"?a=1&b=2", b"[a]=[1]\n[b]=[2]\n"), (b"?seed=x&%73eed=y", b"[seed]=[x]\n[seed]=[y]\n"),
+                    (b"?a&b=", b"[a]\n[b]=[]\n"), (b"?&&a=1&&", b"[a]=[1]\n"), (b"?", b""), (b"", b""),
+                    (b"?a=%zz&%=b", b"[a]=[!]\n[!]=[b]\n"), (b"?x=a=b", b"[x]=[a=b]\n")):
+        st, h, b = get(b"/pairs" + q)
+        check(f"query pairs of {q.decode() or '(none)'}", (st, b) == (200, want), (st, b))
+    st, h, b = get(b"/pairs?a=" + b"x" * 5000 + b"&b=1")
+    check("a 5,000-byte query value, and the pair after it", (st, b) == (200, b"[a]=[!]\n[b]=[1]\n"), (st, b[:80]))
+    # nec-form-parse
+    def form(body, ctype=b"multipart/form-data; boundary=XyZ", chunked=False):
+        head = b"POST /form HTTP/1.1\r\nHost: t\r\n"
+        if ctype is not None:
+            head += b"Content-Type: " + ctype + b"\r\n"
+        if chunked:
+            framed = b"".join(b"%x\r\n" % len(body[i:i + 5000]) + body[i:i + 5000] + b"\r\n"
+                             for i in range(0, len(body), 5000)) + b"0\r\n\r\n"
+            st, h, b = ask(head + b"Transfer-Encoding: chunked\r\n\r\n" + framed)
+        else:
+            st, h, b = ask(head + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        if st != 200:
+            return st, b
+        parts, i = [], 0
+        while i < len(b):
+            e = b.index(b"\n", i)
+            nl, flag, fl, tl, dl = b[i:e].split(b" ")
+            nl, fl, tl, dl = int(nl), int(fl), int(tl), int(dl)
+            i = e + 1
+            name, i = b[i:i + nl], i + nl
+            fname, i = b[i:i + fl], i + fl
+            ptype, i = b[i:i + tl], i + tl
+            data, i = b[i:i + dl], i + dl
+            parts.append((name, flag == b"Y", fname, ptype, data))
+        return st, parts
+
+    def part(name, data, filename=None, ptype=None, extra=b""):
+        d = b'Content-Disposition: form-data; name="' + name + b'"'
+        if filename is not None:
+            d += b'; filename="' + filename + b'"'
+        lines = [d] + ([b"Content-Type: " + ptype] if ptype else []) + ([extra] if extra else [])
+        return b"\r\n".join(lines) + b"\r\n\r\n" + data
+
+    def body_of(*parts_, boundary=b"XyZ", preamble=b"", epilogue=b"\r\n"):
+        out = preamble
+        for p_ in parts_:
+            out += b"--" + boundary + b"\r\n" + p_ + b"\r\n"
+        return out + b"--" + boundary + b"--" + epilogue
+
+    every = bytes(range(256)) * 4
+    st, got = form(body_of(part(b"file", every, b"a.bin", b"application/octet-stream"), part(b"note", b"hi")))
+    check("a file and a field", st == 200 and got == [(b"file", True, b"a.bin", b"application/octet-stream", every),
+                                                     (b"note", False, b"", b"", b"hi")], (st, got))
+    big = os.urandom(262144)
+    st, got = form(body_of(part(b"file", big, b"x"), boundary=b"q:b"), b'multipart/form-data; boundary="q:b"', True)
+    check("256 KiB chunked, a quoted boundary", st == 200 and len(got) == 1 and got[0][4] == big, (st, str(got)[:200]))
+    st, got = form(body_of(part(b"file", b"\r\nhello\r\n--XyZ-not\r\n", b"n.txt"), part(b"e", b"", b"")))
+    check("line ends and a boundary-like line in the data; filename=\"\"",
+          st == 200 and got == [(b"file", True, b"n.txt", b"", b"\r\nhello\r\n--XyZ-not\r\n"), (b"e", True, b"", b"", b"")],
+          (st, got))
+    st, got = form(body_of(part(b"a", b"1"), preamble=b"ignore me\r\n", epilogue=b"\r\ntrailing junk"),
+                   b"Multipart/Form-Data ;  Boundary=XyZ ; charset=x")
+    check("a preamble, an epilogue, any case, spaces", st == 200 and got == [(b"a", False, b"", b"", b"1")], (st, got))
+    st, got = form(b"--XyZ  \t\r\n" + part(b"a", b"1") + b"\r\n--XyZ--")
+    check("transport padding after a delimiter", st == 200 and got == [(b"a", False, b"", b"", b"1")], (st, got))
+    st, got = form(b"--XyZ--\r\n")
+    check("no parts at all", (st, got) == (200, []), (st, got))
+    for ctype, want in ((None, 415), (b"application/json", 415), (b"multipart/mixed; boundary=XyZ", 415),
+                        (b"multipart/form-datax; boundary=XyZ", 415), (b"multipart/form-data", 400),
+                        (b"multipart/form-data; boundary=", 400), (b'multipart/form-data; boundary=""', 400),
+                        (b"multipart/form-data; boundary=" + b"b" * 71, 400),
+                        (b"multipart/form-data; boundary=a; boundary=b", 400),
+                        (b'multipart/form-data; boundary="XyZ', 400)):
+        st, got = form(body_of(part(b"a", b"1")), ctype)
+        check(f"Content-Type {ctype} -> {want}", st == want, (st, got))
+    for bad, why in ((b"", "an empty body"), (b"{", "no delimiter"), (b"--XyZ\r\n", "a delimiter and nothing"),
+                     (b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"", "headers that never end"),
+                     (b"--XyZ\r\n" + part(b"a", b"1"), "no closing delimiter"),
+                     (b"--wrong--\r\n", "another boundary"),
+                     (b"--XyZ\r\nContent-Type: text/plain\r\n\r\nx\r\n--XyZ--", "no Content-Disposition"),
+                     (b"--XyZ\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nx\r\n--XyZ--", "not form-data"),
+                     (b"--XyZ\r\nContent-Disposition: form-data\r\n\r\nx\r\n--XyZ--", "no name"),
+                     (b"--XyZ\r\nno colon here\r\n\r\nx\r\n--XyZ--", "a line that is no header"),
+                     (b"--XyZ\nContent-Disposition: form-data; name=\"a\"\n\nx\n--XyZ--", "bare LF lines"),
+                     (b"--XyZjunk\r\n" + part(b"a", b"1") + b"\r\n--XyZ--", "junk after a boundary")):
+        st, got = form(bad)
+        check(f"malformed: {why} -> 400", st == 400 and got == b"error 3", (st, got))
+    st, got = form(body_of(*[part(b"f%d" % i, b"x") for i in range(257)]))
+    check("257 parts: 400, error 4", (st, got) == (400, b"error 4"), (st, got))
+    st, got = form(body_of(*[part(b"f%d" % i, b"x") for i in range(256)]))
+    check("256 parts taken", st == 200 and len(got) == 256, (st, len(got)))
+    # RFC 2046's body-part without the optional CRLF *OCTET: headers, then the delimiter
+    empty_a = b'--XyZ\r\nContent-Disposition: form-data; name="a"\r\n'
+    st, got = form(empty_a + b"\r\n--XyZ--")
+    check("a part with no data line, last", (st, got) == (200, [(b"a", False, b"", b"", b"")]), (st, got))
+    st, got = form(empty_a + b'\r\n--XyZ\r\nContent-Disposition: form-data; name="b"\r\n\r\n2\r\n--XyZ--')
+    check("a part with no data line, then another",
+          (st, got) == (200, [(b"a", False, b"", b"", b""), (b"b", False, b"", b"", b"2")]), (st, got))
+    st, got = form(b'--XyZ\r\ncontent-DISPOSITION: Form-Data; NAME=a; FileName="x"\r\nCONTENT-type: t/x\r\n\r\n1\r\n--XyZ--')
+    check("header and parameter names in any case, a token name",
+          (st, got) == (200, [(b"a", True, b"x", b"t/x", b"1")]), (st, got))
+    st, got = form(body_of(part(b"file", b"1", b'C:\\dir\\')))
+    check("a filename ending in a backslash, as browsers send it",
+          (st, got) == (200, [(b"file", True, b"C:\\dir\\", b"", b"1")]), (st, got))
+    st, got = form(body_of(part(b"file", b"1", b'a\\"b.bin')))
+    check("an escaped quote in a filename, as Go sends it",
+          (st, got) == (200, [(b"file", True, b'a\\"b.bin', b"", b"1")]), (st, got))
+    st, got = form(b'--XyZ\r\nContent-Disposition: form-data; name="file"; filename="n.txt"; '
+                   b"filename*=utf-8''na%C3%AFve.txt\r\n\r\n1\r\n--XyZ--")
+    check("filename* beside filename is passed over", (st, got) == (200, [(b"file", True, b"n.txt", b"", b"1")]), (st, got))
+    st, got = form(body_of(part(b"a", b"1")), b"multipart/form-data;; boundary=XyZ;")
+    check("empty parameters in the Content-Type", (st, got) == (200, [(b"a", False, b"", b"", b"1")]), (st, got))
     st, h, b = ask(b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nhello")
     check("Content-Length body", b == b"hello", b)
     st, h, b = ask(b"POST /echo HTTP/1.1\r\nhost: t\r\ncontent-length: 3\r\n\r\nabc")
